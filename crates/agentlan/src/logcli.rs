@@ -136,9 +136,9 @@ pub fn render(r: &ActivityRow) -> String {
         "live" => {
             let n = b["count"].as_u64().unwrap_or(0);
             if b["ok"] == true {
-                format!("{t}    ⚡ live → {who}: {n} new ({})", clean(s(b, "how"), false))
+                format!("{t}    ⚡ live → {who}: {n} new ({}){}", clean(s(b, "how"), false), subject(b))
             } else {
-                format!("{t}    ⚠ live → {who} failed: {}", clean(s(b, "error"), false))
+                format!("{t}    ⚠ live → {who} failed{}: {}", subject(b), clean(s(b, "error"), false))
             }
         }
         "session" => match s(b, "status") {

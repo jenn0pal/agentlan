@@ -41,6 +41,8 @@ struct Batch {
     count: u32,
     from: Option<String>,
     intent: Option<String>,
+    /// The newest message's id: the node links the log row to its conversation.
+    msg_id: Option<String>,
     last_at: Option<Instant>,
 }
 
@@ -107,6 +109,7 @@ pub(crate) async fn run(
                 b.count += 1;
                 b.from = data["message"]["from"]["handle"].as_str().map(String::from);
                 b.intent = data["message"]["intent"].as_str().map(String::from);
+                b.msg_id = data["message"]["id"].as_str().map(String::from);
                 b.last_at = Some(Instant::now());
                 continue;
             }
@@ -128,7 +131,7 @@ pub(crate) async fn run(
             }
             if h.1 >= PER_HOUR {
                 tracing::warn!("live: {name}: {PER_HOUR} live deliveries this hour; not pointing at more mail");
-                report(&idents, &name, json!({"ok": false, "count": b.count, "error": format!("reached {PER_HOUR} live deliveries this hour")})).await;
+                report(&idents, &name, json!({"ok": false, "count": b.count, "error": format!("reached {PER_HOUR} live deliveries this hour"), "msgId": b.msg_id})).await;
                 continue;
             }
             h.1 += 1;
@@ -168,11 +171,11 @@ pub(crate) async fn run(
             match res {
                 Ok(how) => {
                     tracing::info!("live: pointed {name} at {} new message(s) via {how}", b.count);
-                    report(&idents, &name, json!({"ok": true, "count": b.count, "how": how, "from": from, "intent": intent})).await;
+                    report(&idents, &name, json!({"ok": true, "count": b.count, "how": how, "from": from, "intent": intent, "msgId": b.msg_id})).await;
                 }
                 Err(e) => {
                     tracing::warn!("live: couldn't reach {name}'s session: {e:#}");
-                    report(&idents, &name, json!({"ok": false, "count": b.count, "error": format!("{e:#}"), "from": from, "intent": intent})).await;
+                    report(&idents, &name, json!({"ok": false, "count": b.count, "error": format!("{e:#}"), "from": from, "intent": intent, "msgId": b.msg_id})).await;
                 }
             }
         }

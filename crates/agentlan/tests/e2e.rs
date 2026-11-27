@@ -1340,19 +1340,23 @@ fn live_delivery_pushes_a_channel_pointer() {
     assert!(notification(&a.rx, "notifications/claude/channel", Duration::from_secs(3)).is_none(), "no push for mail already handed over");
 
     // New mail while not waiting: one channel notification with a pointer.
-    b.tool("send", serde_json::json!({"to": "@lead@pc-one", "intent": "request", "text": "SECRET BODY: please review"}));
+    let sent = b.tool("send", serde_json::json!({"to": "@lead@pc-one", "intent": "request", "subject": "review please", "text": "SECRET BODY: please review"}));
+    let (mid, thread) = (sent["structuredContent"]["sent"]["id"].as_str().unwrap().to_string(), sent["structuredContent"]["sent"]["threadId"].as_str().unwrap().to_string());
     let n = notification(&a.rx, "notifications/claude/channel", Duration::from_secs(10)).expect("channel notification");
     let content = n["params"]["content"].as_str().unwrap();
     assert!(content.contains("1 new message for lead") && content.contains("peer@pc-one") && content.contains("intent request"), "{content}");
     assert!(!content.contains("SECRET BODY"), "pointer only: {content}");
     assert_eq!(n["params"]["meta"]["from"], "peer@pc-one", "{n}");
 
-    // The adapter reported it to the node: it's in the activity log, labelled honestly.
-    wait_until("live delivery in the log", T, || {
-        log_rows(&e, "n1", &["--json"]).iter().any(|r| r["kind"] == "live" && r["body"]["ok"] == true && r["body"]["how"] == "claude channel (pointer sent)")
-    });
+    // The adapter reported it to the node: it's in the activity log, labelled honestly and
+    // linked to the message's conversation.
+    let is_live = |r: &Value| r["kind"] == "live" && r["body"]["ok"] == true && r["body"]["how"] == "claude channel (pointer sent)";
+    wait_until("live delivery in the log", T, || log_rows(&e, "n1", &["--json"]).iter().any(is_live));
+    let live = log_rows(&e, "n1", &["--json"]).into_iter().find(is_live).unwrap();
+    assert!(live["msgId"] == mid.as_str() && live["threadId"] == thread.as_str() && live["body"]["from"] == "peer@pc-one", "{live}");
+    assert!(log_rows(&e, "n1", &["--json", "--thread", &thread]).iter().any(is_live), "shown with its conversation");
     let txt = String::from_utf8(e.run("n1", &["log"]).stdout).unwrap();
-    assert!(txt.contains("⚡ live → lead@pc-one: 1 new (claude channel (pointer sent))"), "{txt}");
+    assert!(txt.contains("⚡ live → lead@pc-one: 1 new (claude channel (pointer sent))  \"review please\""), "{txt}");
 }
 
 /// `agentlan log --json` (or `--network`) as parsed rows.
