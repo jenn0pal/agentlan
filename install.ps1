@@ -63,14 +63,18 @@ function Install-FromSource {
 function Install-FromRelease {
     $Tag = $Version
     if ($Tag -eq 'latest') {
-        # The newest stable release (/releases/latest skips pre-releases); the newest
-        # pre-release only while there's no stable one.
+        # The newest stable release (/releases/latest skips pre-releases). If that lookup
+        # fails, take the newest stable from the list; the newest pre-release only while
+        # there's no stable release at all, so a failed request never installs a beta.
         $Headers = @{ 'User-Agent' = 'agentlan-installer' }
         $Tag = $null
         try { $Tag = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $Headers).tag_name } catch { $Tag = $null }
         if (-not $Tag) {
-            $Releases = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers $Headers
-            $Tag = @($Releases)[0].tag_name
+            # Assign first, then wrap: Windows PowerShell 5.1 emits a JSON array as one object.
+            $Releases = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases?per_page=100" -Headers $Headers
+            $Releases = @($Releases)
+            $Stable = @($Releases | Where-Object { -not $_.prerelease -and -not $_.draft })
+            $Tag = if ($Stable.Count -gt 0) { $Stable[0].tag_name } else { $Releases[0].tag_name }
         }
         if (-not $Tag) { throw 'no AgentLAN release found' }
     }

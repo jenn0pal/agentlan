@@ -76,8 +76,8 @@ from_source() {
 }
 
 # "latest" is the newest stable release (GitHub's /releases/latest skips pre-releases); the
-# newest pre-release only while there's no stable one. AGENTLAN_VERSION=<tag> installs any
-# release, betas included.
+# newest pre-release only while there's no stable release at all, so a failed request never
+# installs a beta. AGENTLAN_VERSION=<tag> installs any release, betas included.
 resolve_version() {
   if [ "$VERSION" != latest ]; then
     echo "$VERSION"
@@ -87,9 +87,7 @@ resolve_version() {
   tag=""
   if download "https://api.github.com/repos/$REPO/releases/latest" "$j" 2>/dev/null; then
     tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$j" | head -n 1)
-  fi
-  if [ -z "$tag" ]; then
-    download "https://api.github.com/repos/$REPO/releases?per_page=1" "$j" || { rm -f "$j"; return 1; }
+  elif download "https://api.github.com/repos/$REPO/releases?per_page=100" "$j" && ! grep -q '"prerelease": *false' "$j"; then
     tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$j" | head -n 1)
   fi
   rm -f "$j"
@@ -103,6 +101,7 @@ from_release() { # <target>
   target="$1"
   if tag=$(resolve_version); then
     base="https://github.com/$REPO/releases/download/$tag"
+    VERSION="$tag" # a source build after a failed download builds this release, not main
   else
     say "Could not query the releases API; trying the latest stable release."
     tag="latest"
