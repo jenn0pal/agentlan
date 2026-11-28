@@ -177,3 +177,38 @@ jobs:
         run: |
           ./install.ps1
           & "$env:AGENTLAN_INSTALL_DIR\agentlan.exe" --version
+      - name: install.ps1 under Windows PowerShell 5.1 (the shell `irm … | iex` usually runs in)
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          AGENTLAN_INSTALL_DIR: ${{ runner.temp }}\agl-ps51
+        run: |
+          ./install.ps1
+          & "$env:AGENTLAN_INSTALL_DIR\agentlan.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'agentlan.exe did not run' }
+      # Last: blocks api.github.com for the rest of the job. With the releases API
+      # unavailable (as when an IP address has used up its hourly limit), both installers
+      # must still install the latest stable release through GitHub's download link.
+      - name: installers with the releases API unreachable
+        shell: bash
+        env:
+          AGENTLAN_INSTALL_DIR: ${{ runner.temp }}/agl-noapi
+        run: |
+          set -o pipefail
+          case "$RUNNER_OS" in
+            Windows)
+              echo "127.0.0.1 api.github.com" >> /c/Windows/System32/drivers/etc/hosts
+              ipconfig //flushdns >/dev/null
+              pwsh -NoProfile -Command './install.ps1 *>&1' 2>&1 | tee out.txt
+              "$(cygpath -u "$AGENTLAN_INSTALL_DIR")/agentlan.exe" --version ;;
+            macOS)
+              echo "127.0.0.1 api.github.com" | sudo tee -a /etc/hosts >/dev/null
+              sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder || true
+              sh install.sh 2>&1 | tee out.txt
+              "$AGENTLAN_INSTALL_DIR/agentlan" --version ;;
+            *)
+              echo "127.0.0.1 api.github.com" | sudo tee -a /etc/hosts >/dev/null
+              sh install.sh 2>&1 | tee out.txt
+              "$AGENTLAN_INSTALL_DIR/agentlan" --version ;;
+          esac
+          grep -q "Could not query the releases API" out.txt

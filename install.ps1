@@ -70,15 +70,24 @@ function Install-FromRelease {
         $Tag = $null
         try { $Tag = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $Headers).tag_name } catch { $Tag = $null }
         if (-not $Tag) {
-            # Assign first, then wrap: Windows PowerShell 5.1 emits a JSON array as one object.
-            $Releases = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases?per_page=100" -Headers $Headers
-            $Releases = @($Releases)
-            $Stable = @($Releases | Where-Object { -not $_.prerelease -and -not $_.draft })
-            $Tag = if ($Stable.Count -gt 0) { $Stable[0].tag_name } else { $Releases[0].tag_name }
+            try {
+                # Assign first, then wrap: Windows PowerShell 5.1 emits a JSON array as one object.
+                $Releases = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases?per_page=100" -Headers $Headers
+                $Releases = @($Releases)
+                $Stable = @($Releases | Where-Object { -not $_.prerelease -and -not $_.draft })
+                $Tag = if ($Stable.Count -gt 0) { $Stable[0].tag_name } else { $Releases[0].tag_name }
+            } catch { $Tag = $null }
         }
-        if (-not $Tag) { throw 'no AgentLAN release found' }
     }
-    $Base = "https://github.com/$Repo/releases/download/$Tag"
+    if ($Tag) {
+        $Base = "https://github.com/$Repo/releases/download/$Tag"
+    } else {
+        # The API is unavailable (e.g. its hourly limit for this IP address is used up):
+        # GitHub's latest-release download link needs no API call, as in install.sh.
+        Write-Host 'Could not query the releases API; trying the latest stable release.'
+        $Tag = 'latest'
+        $Base = "https://github.com/$Repo/releases/latest/download"
+    }
     $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("agentlan-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $Tmp | Out-Null
     try {
