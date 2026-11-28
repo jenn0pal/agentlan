@@ -8,7 +8,7 @@
 # when no prebuilt binary matches.
 #
 # Options (environment variables):
-#   AGENTLAN_VERSION=v0.1.0      install a specific release (default: latest)
+#   AGENTLAN_VERSION=v0.1.0      install a specific release, betas included (default: the latest stable)
 #   AGENTLAN_INSTALL_DIR=~/bin   where to put the binary (default: ~/.local/bin)
 #   AGENTLAN_FROM_SOURCE=1       build from source with cargo instead of downloading
 set -eu
@@ -75,15 +75,23 @@ from_source() {
   rm -rf "$root"
 }
 
-# GitHub's /releases/latest skips pre-releases; the releases API lists them too (newest first).
+# "latest" is the newest stable release (GitHub's /releases/latest skips pre-releases); the
+# newest pre-release only while there's no stable one. AGENTLAN_VERSION=<tag> installs any
+# release, betas included.
 resolve_version() {
   if [ "$VERSION" != latest ]; then
     echo "$VERSION"
     return 0
   fi
   j=$(mktemp)
-  download "https://api.github.com/repos/$REPO/releases?per_page=1" "$j" || { rm -f "$j"; return 1; }
-  tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$j" | head -n 1)
+  tag=""
+  if download "https://api.github.com/repos/$REPO/releases/latest" "$j" 2>/dev/null; then
+    tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$j" | head -n 1)
+  fi
+  if [ -z "$tag" ]; then
+    download "https://api.github.com/repos/$REPO/releases?per_page=1" "$j" || { rm -f "$j"; return 1; }
+    tag=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$j" | head -n 1)
+  fi
   rm -f "$j"
   [ -n "$tag" ] && echo "$tag"
 }

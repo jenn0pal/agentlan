@@ -1202,7 +1202,19 @@ Where the code differs from this spec, and why:
   - When a real window closes, its server exits: only the open session's server remained under a daemon that had hosted earlier sessions.
   - A conversation started over the daemon API and abandoned without unsubscribing kept its server running until it was stopped.
 
-**v0.2.0-beta.6 (in progress): seeing what happens (user request: "some logs or anything that we can observe and view interactions").**
+**v0.2.0 (stable): the beta.6 features, checked with real sessions.**
+- **Real test (2026-11-27, Mac, a real Codex session):** the log and the dashboard record live delivery.
+  - **Idle:** the live row came 2 s after the send; Codex read it at 7 s and replied at 14 s.
+  - **Busy:** a second message sent mid-task was logged as live within 2 s. Codex answered it at 9 s, before finishing the first task.
+- **Live rows are linked to their conversation.**
+  - **What the adapter reports:** the newest message's id with each live delivery.
+  - **What the node checks:** it links the row only if that message is in the reporting identity's own inbox. Thread, sender and subject come from the stored envelope, never from the client.
+  - **Where it shows:** `log --thread` and the dashboard's conversation view now include it.
+  - **Older adapters:** they send no id and get an unlinked row.
+- **The installers' default is the newest stable release.** A pre-release is used only while no stable one exists; `AGENTLAN_VERSION=<tag>` still installs any release.
+- **Test race fixed:** a CI test read the log before the node's 100 ms batched write.
+
+**v0.2.0-beta.6 (2026-11-27): seeing what happens (user request: "some logs or anything that we can observe and view interactions").**
 - **Activity table (`node.db`):** each node records sent, received, state (seen/handled/expired), session (connected/role change/disconnected), wake (started/finished/skipped), pause/resume, and node start/stop.
   - **Self-contained rows:** sender, intent, subject and thread are copied in, because messages expire.
   - **Best-effort:** a failed insert never fails the operation it describes.

@@ -6,7 +6,7 @@
 # installs it and adds it to your user PATH.
 #
 # Options (environment variables):
-#   $env:AGENTLAN_VERSION = 'v0.1.0'           install a specific release (default: latest)
+#   $env:AGENTLAN_VERSION = 'v0.1.0'           install a specific release, betas included (default: the latest stable)
 #   $env:AGENTLAN_INSTALL_DIR = 'C:\tools\agl'  where to put the binary
 #                                               (default: %LOCALAPPDATA%\Programs\agentlan)
 #   $env:AGENTLAN_FROM_SOURCE = '1'            build from source with cargo instead of downloading
@@ -63,9 +63,15 @@ function Install-FromSource {
 function Install-FromRelease {
     $Tag = $Version
     if ($Tag -eq 'latest') {
-        # /releases/latest skips pre-releases; the releases API lists them too (newest first).
-        $Releases = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers @{ 'User-Agent' = 'agentlan-installer' }
-        $Tag = @($Releases)[0].tag_name
+        # The newest stable release (/releases/latest skips pre-releases); the newest
+        # pre-release only while there's no stable one.
+        $Headers = @{ 'User-Agent' = 'agentlan-installer' }
+        $Tag = $null
+        try { $Tag = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $Headers).tag_name } catch { $Tag = $null }
+        if (-not $Tag) {
+            $Releases = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$Repo/releases?per_page=1" -Headers $Headers
+            $Tag = @($Releases)[0].tag_name
+        }
         if (-not $Tag) { throw 'no AgentLAN release found' }
     }
     $Base = "https://github.com/$Repo/releases/download/$Tag"
