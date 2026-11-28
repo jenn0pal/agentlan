@@ -78,8 +78,8 @@
       }
       case 'live':
         return b.ok === true
-          ? { icon: '⚡', cls: '', text: `live → ${who}: ${b.count || 0} new (${str(b.how)})` }
-          : { icon: '⚠', cls: 'bad', text: `live → ${who} failed: ${str(b.error)}` };
+          ? { icon: '⚡', cls: '', text: `live → ${who}: ${b.count || 0} new (${str(b.how)})${subj(b)}` }
+          : { icon: '⚠', cls: 'bad', text: `live → ${who} failed${subj(b)}: ${str(b.error)}` };
       case 'session':
         if (b.status === 'attached') return { icon: '●', cls: 'minor', text: `${who} connected (${str(b.runner) || '?'}${b.role ? ' · role ' + str(b.role) : ''}${b.description ? ' · ' + str(b.description) : ''})` };
         if (b.status === 'updated') return { icon: '●', cls: 'minor', text: `${who} is now role ${str(b.role)}` };
@@ -212,6 +212,10 @@
           const s = label.get(str(r.body.state)) || str(r.body.state);
           if (!states.has(r.msgId)) states.set(r.msgId, []);
           states.get(r.msgId).push(`${s} by ${str(r.body.handle) || '?'} ${time(r.ts)}`);
+        } else if (r.kind === 'live' && r.msgId) {
+          const b = r.body || {};
+          if (!states.has(r.msgId)) states.set(r.msgId, []);
+          states.get(r.msgId).push(`live → ${str(b.handle) || '?'}${b.ok === true ? '' : ' failed'} ${time(r.ts)}`);
         }
       }
       for (const r of rows) {

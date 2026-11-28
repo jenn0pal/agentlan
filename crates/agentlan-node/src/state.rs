@@ -1171,11 +1171,23 @@ impl NodeState {
                     return Err(IpcErr("INVALID", format!("unknown report kind '{kind}'")));
                 }
                 let short = |k: &str, n: usize| data[k].as_str().map(|s| s.chars().take(n).collect::<String>());
-                let body = json!({
+                let mut body = json!({
                     "count": data["count"].as_u64(), "ok": data["ok"].as_bool(),
                     "how": short("how", 80), "error": short("error", 300), "from": short("from", 120), "intent": short("intent", 40),
                 });
-                self.activity("live", Some(&a), None, body);
+                // Link the row to the newest message's conversation, only if that message is
+                // in this identity's own inbox: message, thread, sender and subject come from
+                // the stored envelope, never from the client.
+                let msg = data["msgId"]
+                    .as_str()
+                    .filter(|m| m.len() <= agentlan_proto::amf::MAX_ID_LEN)
+                    .filter(|m| self.db.query_row("SELECT 1 FROM inbox WHERE agent_id=?1 AND msg_id=?2", params![a, m], |_| Ok(())).optional().ok().flatten().is_some())
+                    .and_then(|m| self.envelope(m));
+                if let (Some(_), Value::Object(o)) = (&msg, &mut body) {
+                    o.remove("from");
+                    o.remove("intent");
+                }
+                self.activity("live", Some(&a), msg.as_ref(), body);
                 Ok(Some(json!({"recorded": true})))
             }
             IpcOp::Detach => {
