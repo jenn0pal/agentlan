@@ -1749,4 +1749,6 @@ fn service_run_serves_and_stops_cleanly() {
         let rows = log_rows(&e, "srv", &["--json"]);
         assert!(rows.iter().any(|r| r["kind"] == "node" && r["body"]["status"] == "stopped"), "the node logged its stop (a clean shutdown)");
     }
+    #[cfg(not(unix))]
+    e.kill(svc);
 }

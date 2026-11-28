@@ -805,7 +805,7 @@ mod tests {
         let s = render_plist(&d);
         assert!(s.contains("<string>/Users/a b/.local/bin/agentlan</string>"), "{s}");
         assert!(s.contains("/odd&amp;&lt;dir&gt;&quot;&apos;%$x"), "{s}");
-        assert!(s.contains("<string>/Users/a b/Library/Application Support/dev.agentlan.agentlan/service.log</string>"), "{s}");
+        assert!(s.contains(&format!("<string>{}</string>", log_path(&d.home).display())), "{s}");
         assert!(s.contains("<key>SuccessfulExit</key>\n    <false/>"), "restart on crash, not on a clean stop: {s}");
         assert_eq!(parse_plist(&s), Some(d));
         assert_eq!(parse_plist("<plist><dict><key>ProgramArguments</key><array><string>/bin/sh</string></array></dict></plist>"), None);
