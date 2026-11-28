@@ -1322,7 +1322,7 @@ Where the code differs from this spec, and why:
 - **Like `agentlan up` without the terminal parts:** it always runs the hub, and runs the node in-process (`with_hub`) unless one is already running (an agent's `connect` may have started one, which `up` already handles). It prints no join code; `agentlan hub invite` makes them.
 - **Address:** it binds the saved listen address in `hub.json`. A one-off `up --listen` override doesn't carry over; `status` shows the bound address.
 - **Clean stop:** on SIGTERM it asks its node to shut down (flushing the log), stops the hub, and exits 0. `up` has no handler today, so SIGTERM kills it on the spot.
-- **Logs:** stdout and stderr go to `<home>/service.log`, through the manager (launchd `StandardOutPath`; systemd `StandardOutput=append:`).
+- **Logs:** on macOS, stdout and stderr go to `<home>/service.log` (launchd `StandardOutPath`). On Linux they go to the journal (`journalctl --user -u agentlan`), because `append:` paths can't hold the spaces a home path may have.
 - **Kept from today, deliberately:**
   - **`with_hub`:** nodes running with the hub are never restarted unattended. Local idleness says nothing about remote agents using the hub.
   - **Separate commands:** `agentlan node stop` still stops only the node.

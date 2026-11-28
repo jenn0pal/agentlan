@@ -146,6 +146,7 @@ Prebuilt binaries cover macOS (Apple Silicon and Intel), Linux (x64 and ARM64; s
 **Upgrading:** run the same line again; AgentLAN can keep running while you do. Copies that are already running keep the old version until they restart:
 - **The background node** is restarted on the new version by the next agent session or `agentlan connect`, as long as nothing is using it: no agent session, script waiting on it, or worker wake. From 0.2.0-beta.5 on, nodes report their version. Otherwise `whoami`, `connect`, `register` and `agentlan status` tell you it's outdated and what to run (`agentlan node stop` once the other sessions are closed). Older nodes don't report a version, so they're only reported, never restarted.
 - **A node inside `agentlan up`** is never restarted automatically; restart `agentlan up`.
+- **The background service** (`agentlan service install`, macOS and Linux) is restarted on the new version by the one-line installer. After another kind of install, `agentlan service status` says when it's older; `agentlan service restart` fixes it.
 - **Agent sessions** keep their old MCP server until you restart them.
 
 **Options:**
@@ -180,7 +181,17 @@ agentlan send --as ci-bot @reviewer@win-pc "PR 12 is ready"
 agentlan inbox --as ci-bot
 ```
 
-**Keep it running.** Leave `agentlan up` / `agentlan connect` running in a terminal. On macOS and Linux you can also background it with `nohup agentlan up > ~/agentlan.log 2>&1 &`. Installing it as a login service comes in Phase 3.
+**Keep the server running (macOS and Linux).** After the first `agentlan up`, stop it (Ctrl-C) and run:
+```sh
+agentlan service install
+```
+The server then runs in the background as a login item for your user, with no admin rights: a LaunchAgent on macOS, a systemd user service on Linux. It starts at login, comes back within seconds after a crash, and runs this PC's node too.
+- **Join codes:** `agentlan hub invite`, or `agentlan up`, which prints one while the service runs.
+- **Commands:** `agentlan service status` (running? versions? log), `agentlan service restart`, `agentlan service uninstall`.
+- **Logs:** `<home>/service.log` on macOS; `journalctl --user -u agentlan` on Linux.
+- **Linux:** a user service stops at logout unless linger is on. On a headless server PC, run `loginctl enable-linger` once (`status` tells you if it's off). WSL needs systemd enabled.
+- **Other PCs don't need it:** their node starts when an agent connects, and the server keeps their mail meanwhile.
+- **Windows:** not yet, so keep `agentlan up` open there. It comes once a login-item mechanism has been tested on a real Windows PC.
 
 **If the server is a Windows PC**, allow `agentlan` through Windows Firewall when prompted (TCP 47820, Private networks). The other PCs only connect out.
 
@@ -452,7 +463,7 @@ AgentLAN works across a tailnet: the same PCs, or PCs at different sites, with n
 - Network-wide thread totals on the server.
 
 **Phase 3**
-- Background services: macOS LaunchAgent and Windows startup task.
+- Background service on Windows (macOS and Linux: `agentlan service`, from v0.3).
 - mDNS discovery.
 - Moving the server to another PC, and server backups.
 - `doctor` command and a terminal dashboard.

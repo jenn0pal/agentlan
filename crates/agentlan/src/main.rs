@@ -3,6 +3,7 @@
 mod dashboard;
 mod hooks;
 mod logcli;
+mod service;
 mod wakecli;
 
 use std::io::Read;
@@ -55,6 +56,12 @@ enum Cmd {
         /// This PC's name on the network (default: hostname).
         #[arg(long)]
         alias: Option<String>,
+    },
+    /// Keep the server running in the background on the server PC: starts at login,
+    /// comes back after a crash (macOS and Linux)
+    Service {
+        #[command(subcommand)]
+        cmd: service::ServiceCmd,
     },
     /// Server (hub) commands — run them on whichever PC you pick as the server.
     Hub {
@@ -448,6 +455,27 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             HubCmd::Run { listen } => agentlan_hub::run(home, listen).await?,
         },
         Cmd::Up { name, listen, advertise, tailscale, alias } => {
+            // The background service already runs this server: just print a join code.
+            if service::running_for(home) {
+                let hf = agentlan_hub::load(home)?;
+                let port: u16 = hf.listen.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(agentlan_hub::DEFAULT_PORT);
+                let addrs = if advertise.is_empty() {
+                    let scope = if tailscale { agentlan_node::netif::InviteScope::Tailscale } else { agentlan_node::netif::InviteScope::Default };
+                    agentlan_node::netif::invite_addrs(port, scope)
+                } else {
+                    advertise
+                };
+                if addrs.is_empty() {
+                    bail!("no LAN or Tailscale address found for other PCs; pass --advertise HOST:PORT");
+                }
+                let code = agentlan_hub::invite(home, addrs.clone(), Duration::from_secs(15 * 60))?;
+                println!("✓ The AgentLAN service runs the server on this PC (`agentlan service status`); other PCs reach it at: {}", addrs.join(", "));
+                println!("\nOn each other PC, run (code valid 15 min; `agentlan hub invite` makes more):\n\n  agentlan connect {}\n", code.encode());
+                if listen.is_some() || alias.is_some() || name != "home-lab" {
+                    eprintln!("(--listen, --alias and --name don't apply while the service runs the server)");
+                }
+                return Ok(());
+            }
             // The node may already be running (e.g. started by an agent's `connect`): then only
             // the server starts here and the node is left as it is.
             let mut node_up = node_running(home).await;
@@ -687,6 +715,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
         }
         Cmd::Watch { as_agent, json } => stream(home, Some(IpcOp::Watch { agent: as_agent }), json).await?,
         Cmd::Dashboard { port } => dashboard::run(home, port).await?,
+        Cmd::Service { cmd } => service::cmd(cmd, home).await?,
         Cmd::Log { follow, network, agent, thread, since, limit, body, json } => {
             logcli::run(home, logcli::LogArgs { follow, network, agent, thread, since, limit, body, json }).await?
         }

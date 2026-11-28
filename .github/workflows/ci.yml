@@ -30,3 +30,29 @@ jobs:
         run: cargo test --workspace --locked
       - name: Clippy (errors only)
         run: cargo clippy --workspace --all-targets --locked
+
+  # The background service, installed for real on a throwaway runner: launchd on macOS,
+  # systemd --user on Linux (tests elsewhere never touch the OS's login items).
+  service:
+    name: service, real login item (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build -p agentlan --locked
+      - name: User systemd session (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          rt="/run/user/$(id -u)"
+          for _ in $(seq 1 50); do [ -S "$rt/bus" ] && break; sleep 0.2; done
+          echo "XDG_RUNTIME_DIR=$rt" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$rt/bus" >> "$GITHUB_ENV"
+      - name: Install, crash, restart, uninstall
+        run: bash .github/ci/service-smoke.sh
