@@ -1292,3 +1292,68 @@ Where the code differs from this spec, and why:
   - the loop guard still applies;
   - `AGENTLAN_LIVE=off` disables it.
 
+
+## 16. Background service (v0.3, design)
+
+**Problem:** the network lives in a terminal. The server PC needs `agentlan up` open, so a restart or a closed window takes every agent offline until someone starts it again. On other PCs the node is started by the first agent's `connect` and lasts until a reboot.
+
+**Goal:** `agentlan service install` once per PC. AgentLAN then starts at login, restarts itself after a crash, and picks up upgrades by itself when nothing is using it. No admin rights on any OS.
+
+### 16.1 Commands
+- **`agentlan service install`:**
+  - writes the OS's login-item definition for this user and `--home`, pointing at this binary's absolute path, and starts it;
+  - idempotent: re-running it updates the path;
+  - refuses on a PC that hasn't joined yet (`agentlan up` or `agentlan connect <code>` first).
+- **`agentlan service uninstall`:** stops it and removes the definition.
+- **`agentlan service status`:**
+  - whether it's installed, and which binary it points at;
+  - the supervisor's pid, and the node's version and pid;
+  - whether it runs the server, and the log paths.
+- **`agentlan service restart`:** restarts the worker now on the current binary, even if busy.
+- **Hidden:** `service run [--background]` (the supervisor) and `service worker`.
+
+### 16.2 Processes: supervisor and worker (the same on every OS)
+- **Supervisor (`service run`):** tiny, and what the OS starts at login. It records the binary's path once at startup and runs the worker as a child.
+  - **Crash restarts:** it respawns the worker with backoff (1 s doubling to 60 s; reset after 5 healthy minutes).
+  - **Logs:** it writes `node/service.log` and hands the worker `node/node.log`, rotated at 10 MB.
+  - **Upgrades by themselves:** every 5 s it checks whether the file at the recorded path changed (size or mtime). If it did, it asks the worker's node `ShutdownIfIdle`; once that node stops, the worker exits and the supervisor respawns it from the new file. While the node is busy it retries every 30 s and logs that it's waiting.
+  - **Control file:** `service restart` writes `node/service.ctl`, which the supervisor polls every 2 s. That's the same on every OS, so Windows needs no signals.
+  - **Clean stop:** on SIGTERM (launchd or systemd stopping it), it sends the node `Shutdown`, waits up to 5 s for the worker, then exits.
+- **Worker (`service worker`):** runs this PC's part of the network.
+  - **Server:** if this PC hosts the server (`hub/hub.json`), it always runs the hub. On "address in use" (an `agentlan up` in a terminal), it retries every 10 s, so the service takes over once that window closes.
+  - **Node:** it runs the node in-process with `RunOpts { with_hub, supervised: true }`.
+  - **Another node already running** (an agent's `connect` started one): it waits and polls every 2 s, taking over when that node exits. Losing the start race with an agent's `ensure_running` sends it back to waiting; it doesn't crash.
+  - **When its node stops,** the worker exits, hub included, and the supervisor brings it back (on the new binary if it changed).
+
+**Changes elsewhere:**
+- **`ShutdownIfIdle`** is allowed for a `supervised` node even with the hub: the supervisor brings both back within seconds, and other PCs reconnect with their usual backoff.
+- **`refresh_outdated`** leaves `supervised` nodes alone (`Status` reports `supervised: true`), because the supervisor does upgrades.
+- **`ensure_running`:** if the service's supervisor is alive (`node/service.pid`), it waits up to 5 s for the service's node before starting its own. This avoids stray nodes during a worker restart.
+- **`agentlan up` with the service running:** it prints a join code (as `hub invite`) and says the service runs the server, instead of failing on the port.
+
+### 16.3 Per-OS login items (user level, no admin)
+- **macOS:** `~/Library/LaunchAgents/dev.agentlan.agentlan.plist`.
+  - **Settings:** `RunAtLoad`, `KeepAlive` (a backstop if the supervisor itself crashes), stdout and stderr to `node/service.err`.
+  - **Commands:** `launchctl bootstrap gui/$UID` to load; `bootout` to stop or remove; `launchctl print` for status.
+- **Linux:** `~/.config/systemd/user/agentlan.service`.
+  - **Settings:** `Restart=always`, `RestartSec=5`, `KillMode=mixed` (SIGTERM to the supervisor, which stops the worker), `WantedBy=default.target`; `systemctl --user enable --now`.
+  - **Linger:** without `loginctl enable-linger`, the service stops at logout. `install` prints that hint when linger is off; a headless server PC needs it.
+  - **No user systemd** (e.g. WSL without systemd): a clear error that says so.
+- **Windows:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `AgentLAN` = `"<exe>" --home "<home>" service run --background`. `install` also starts it now, detached.
+  - **Not a Scheduled Task:** creating an at-logon task usually needs elevation, and restart-on-failure doesn't trigger on a program's exit code. Crash restarts come from the supervisor instead.
+  - **Console window:** `--background` calls `FreeConsole()` (kernel32, no new crate), so the console only flashes at login. The worker is started with `CREATE_NO_WINDOW`.
+  - **Stop and uninstall:** they write `stop` to `service.ctl`, so the supervisor shuts the worker down and exits; after 10 s they kill both pids from `service.pid`.
+
+### 16.4 Upgrades
+- **The one-line installers need no service logic:** the new file at the same path is the upgrade signal. On Windows the running exe is renamed aside first (as today), and the supervisor watches the path, not its own image.
+- **The supervisor itself** stays on the version it started with until the next login or `agentlan service install`. It's small on purpose.
+
+### 16.5 Tests
+- **e2e (all OSes, no OS manager):** run `service run` in the foreground from a copied binary. Check that:
+  - the node comes up;
+  - a killed worker comes back;
+  - `service restart` restarts it;
+  - replacing the binary file restarts it when idle and waits while a session is attached;
+  - it waits for and then takes over from an agent-started node;
+  - on the server PC, the hub retries while the port is taken.
+- **Login items:** a dry-run mode that prints the definition and commands is checked in CI. Real installs are checked by hand on the Mac and the Windows PC.
