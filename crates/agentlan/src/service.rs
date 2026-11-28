@@ -128,9 +128,19 @@ async fn run(home: &Path) -> Result<()> {
             }
             _ = &mut stop => {
                 println!("{} stopping", stamp());
-                if let Some(t) = node_task.take() {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), crate::call(home, agentlan_proto::ipc::IpcOp::Shutdown)).await;
-                    let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+                if let Some(mut t) = node_task.take() {
+                    // Keep asking: a node still starting has no socket yet, and must not be
+                    // cut off mid-start without its clean shutdown.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut asked = false;
+                    while Instant::now() < deadline {
+                        if !asked {
+                            asked = matches!(tokio::time::timeout(Duration::from_secs(1), crate::call(home, agentlan_proto::ipc::IpcOp::Shutdown)).await, Ok(Ok(_)));
+                        }
+                        if tokio::time::timeout(Duration::from_millis(200), &mut t).await.is_ok() {
+                            break;
+                        }
+                    }
                 }
                 hub_task.abort();
                 println!("{} stopped", stamp());
@@ -176,21 +186,30 @@ fn plan(home: &Path) -> Result<Def> {
         );
     }
     let exe = std::env::current_exe().context("finding this program's path")?;
-    let exe = exe.canonicalize().unwrap_or(exe);
     if is_build_dir(&exe) {
         bail!(
             "{} is a build output, which the next build replaces; install AgentLAN first (the one-line installer or `cargo install`), then run `agentlan service install` from there",
             exe.display()
         );
     }
-    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    // Absolute, but symlinks kept: resolving them (e.g. /tmp → /private/tmp) can push the
+    // node's socket path past the OS limit.
+    let home = norm(home);
     for p in [&exe, &home] {
         if p.to_string_lossy().chars().any(|c| c.is_control()) {
             bail!("{} contains control characters; use a plain path", p.display());
         }
     }
+    if exe.to_string_lossy().contains('$') {
+        bail!("{} contains `$`, which the service manager may expand; install AgentLAN in a plain path", exe.display());
+    }
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".into());
     Ok(Def { exe, home, path_env })
+}
+
+/// An absolute form of a path without resolving symlinks (how homes are compared).
+fn norm(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// A cargo build directory (`…/target/debug/agentlan`, `…/target/release/agentlan`).
@@ -219,8 +238,9 @@ async fn install(home: &Path) -> Result<()> {
             bail!("the server's address {listen} is in use, probably by `agentlan up` in a terminal; stop it (Ctrl-C), then run `agentlan service install` again");
         }
     }
+    let before = if ours_running { os::state()?.pid } else { None };
     os::write_and_start(&def)?;
-    let ready = wait_ready(&def.home, Duration::from_secs(20)).await;
+    let ready = wait_ready(&def.home, before, Duration::from_secs(20)).await;
     let st = os::state()?;
     match ready {
         Ok(addr) => println!("✓ AgentLAN service installed and running (pid {}); the server listens on {addr}", st.pid.map(|p| p.to_string()).unwrap_or("?".into())),
@@ -261,17 +281,19 @@ async fn restart(if_installed: bool) -> Result<()> {
         }
         bail!("no AgentLAN service is installed (`agentlan service install` on the server PC)");
     };
-    if let Ok(me) = std::env::current_exe().map(|p| p.canonicalize().unwrap_or(p))
+    if let Ok(me) = std::env::current_exe()
         && me != def.exe
     {
-        eprintln!(
-            "note: the service runs {}, not this program ({}); run `agentlan service install` from the one you want it to use",
-            def.exe.display(),
-            me.display()
-        );
+        let msg = format!("the service runs {}, not this program ({}); run `{} service install` to switch it to this one", def.exe.display(), me.display(), me.display());
+        if if_installed {
+            // The installer just put a new version here: restarting the other one wouldn't upgrade anything.
+            bail!("{msg}");
+        }
+        eprintln!("note: {msg}");
     }
+    let before = os::state()?.pid;
     os::restart()?;
-    let addr = wait_ready(&def.home, Duration::from_secs(20)).await.with_context(|| format!("the service didn't come back (see {})", log_path(&def.home).display()))?;
+    let addr = wait_ready(&def.home, before, Duration::from_secs(20)).await.with_context(|| format!("the service didn't come back (see {})", log_path(&def.home).display()))?;
     let v = node_version(&def.home).await;
     println!("✓ AgentLAN service restarted; the server listens on {addr}{}", v.map(|v| format!(", this PC's node runs {v}")).unwrap_or_default());
     Ok(())
@@ -283,11 +305,11 @@ async fn status(home: &Path, as_json: bool) -> Result<()> {
     let st = if def.is_some() { Some(os::state()?) } else { None };
     let h = def.as_ref().map(|d| d.home.clone()).unwrap_or_else(|| home.to_path_buf());
     let listen = agentlan_hub::load(&h).ok().map(|f| f.listen);
+    let node = node_status(&h).await;
     let serving = match &listen {
-        Some(l) => tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(loopback(l))).await.is_ok_and(|r| r.is_ok()),
+        Some(l) => server_ok(&h, l, node.as_ref()).await,
         None => false,
     };
-    let node = node_status(&h).await;
     let node_version = node.as_ref().and_then(|n| n["version"].as_str().map(String::from));
     let outdated = node_version.as_deref().is_some_and(|v| agentlan_node::version_older(v, VERSION));
     let v = json!({
@@ -352,19 +374,29 @@ fn loopback(listen: &str) -> String {
     }
 }
 
-/// Until the server answers on its port and (if this PC joined) a node runs.
-async fn wait_ready(home: &Path, max: Duration) -> Result<String> {
+/// Is this home's server really serving? If this PC joined it, its node must report the
+/// server `ready`: a completed handshake with this server's key, which an unrelated
+/// program on the port can't fake. Otherwise (no node here), the port must answer.
+async fn server_ok(home: &Path, listen: &str, node: Option<&Value>) -> bool {
+    if agentlan_node::load_config(home).is_ok() {
+        return node.is_some_and(|n| n["hub"] == "ready");
+    }
+    tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(loopback(listen))).await.is_ok_and(|r| r.is_ok())
+}
+
+/// Until the manager runs a process (a new one, if `before` is given) and the server it
+/// runs is serving (see [`server_ok`]).
+async fn wait_ready(home: &Path, before: Option<u32>, max: Duration) -> Result<String> {
     let listen = agentlan_hub::load(home)?.listen;
-    let addr = loopback(&listen);
-    let joined = agentlan_node::load_config(home).is_ok();
     let t = Instant::now();
     loop {
-        let serving = tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(&addr)).await.is_ok_and(|r| r.is_ok());
-        if serving && (!joined || crate::node_running(home).await) {
+        let st = os::state()?;
+        let fresh = st.running && st.pid.is_some() && (before.is_none() || st.pid != before);
+        if fresh && server_ok(home, &listen, node_status(home).await.as_ref()).await {
             return Ok(listen);
         }
         if t.elapsed() > max {
-            bail!("nothing answered on {addr} within {}s", max.as_secs());
+            bail!("the server on {listen} wasn't ready within {}s", max.as_secs());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -455,17 +487,17 @@ pub fn parse_plist(s: &str) -> Option<Def> {
     }
 }
 
-/// One systemd word: quoted, with `\` and `"` escaped, and `%` / `$` doubled so systemd
-/// doesn't expand specifiers or variables.
+/// One systemd word: quoted, with `\` and `"` escaped and `%` doubled (specifiers). In
+/// `ExecStart=` arguments `$` is doubled too (variables); `Environment=` takes `$` literally.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn sd_quote(s: &str) -> String {
+fn sd_quote(s: &str, dollar: bool) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {
             '\\' => o.push_str("\\\\"),
             '"' => o.push_str("\\\""),
             '%' => o.push_str("%%"),
-            '$' => o.push_str("$$"),
+            '$' if dollar => o.push_str("$$"),
             c => o.push(c),
         }
     }
@@ -475,7 +507,7 @@ fn sd_quote(s: &str) -> String {
 
 /// Undo [`sd_quote`] for the words of one line.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn sd_words(line: &str) -> Vec<String> {
+fn sd_words(line: &str, dollar: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -498,7 +530,7 @@ fn sd_words(line: &str) -> Vec<String> {
                         chars.next();
                         w.push('%');
                     }
-                    '$' if chars.peek() == Some(&'$') => {
+                    '$' if dollar && chars.peek() == Some(&'$') => {
                         chars.next();
                         w.push('$');
                     }
@@ -525,7 +557,7 @@ fn sd_words(line: &str) -> Vec<String> {
 pub fn render_unit(d: &Def) -> String {
     let exec = [d.exe.to_string_lossy().into_owned(), "--home".into(), d.home.to_string_lossy().into_owned(), "service".into(), "run".into()]
         .iter()
-        .map(|a| sd_quote(a))
+        .map(|a| sd_quote(a, true))
         .collect::<Vec<_>>()
         .join(" ");
     format!(
@@ -545,15 +577,15 @@ pub fn render_unit(d: &Def) -> String {
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        sd_quote(&format!("PATH={}", d.path_env))
+        sd_quote(&format!("PATH={}", d.path_env), false)
     )
 }
 
 /// The exe, home and PATH back out of a unit this module wrote.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_unit(s: &str) -> Option<Def> {
-    let exec = sd_words(s.lines().find_map(|l| l.strip_prefix("ExecStart="))?);
-    let path = s.lines().find_map(|l| l.strip_prefix("Environment=")).map(sd_words).and_then(|w| w.into_iter().next()).and_then(|w| w.strip_prefix("PATH=").map(String::from));
+    let exec = sd_words(s.lines().find_map(|l| l.strip_prefix("ExecStart="))?, true);
+    let path = s.lines().find_map(|l| l.strip_prefix("Environment=")).map(|l| sd_words(l, false)).and_then(|w| w.into_iter().next()).and_then(|w| w.strip_prefix("PATH=").map(String::from));
     match exec.as_slice() {
         [exe, flag, home, svc, run] if flag == "--home" && svc == "service" && run == "run" => Some(Def { exe: exe.into(), home: home.into(), path_env: path.unwrap_or_default() }),
         _ => None,
@@ -640,7 +672,12 @@ mod os {
     }
 
     pub fn stop_and_remove() -> Result<()> {
-        let _ = sh("launchctl", &["bootout", &target()]);
+        if let Err(e) = sh("launchctl", &["bootout", &target()]) {
+            // Not loaded is fine; failing to stop a loaded job isn't (it would keep running).
+            if sh("launchctl", &["print", &target()]).is_ok() {
+                return Err(e).context("stopping the LaunchAgent");
+            }
+        }
         let p = plist_path()?;
         std::fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))
     }
@@ -678,7 +715,8 @@ mod os {
     }
 
     pub fn state() -> Result<State> {
-        let Ok(out) = systemctl(&["show", UNIT, "-p", "ActiveState", "-p", "MainPID"]) else { return Ok(State::default()) };
+        // An unreachable user bus isn't "not running": say so instead.
+        let out = systemctl(&["show", UNIT, "-p", "ActiveState", "-p", "MainPID"]).context("asking systemd about the service (`systemctl --user` must work in this shell)")?;
         let field = |k: &str| out.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
         Ok(State { running: field("ActiveState=").as_deref() == Some("active"), pid: field("MainPID=").and_then(|p| p.parse().ok()).filter(|p| *p != 0) })
     }
@@ -702,7 +740,7 @@ mod os {
     }
 
     pub fn stop_and_remove() -> Result<()> {
-        let _ = systemctl(&["disable", "--now", UNIT]);
+        systemctl(&["disable", "--now", UNIT]).context("stopping the service")?;
         let p = unit_path()?;
         std::fs::remove_file(&p).with_context(|| format!("removing {}", p.display()))?;
         let _ = systemctl(&["daemon-reload"]);
@@ -746,8 +784,7 @@ mod os {
 /// Whether the installed service is running this home's server (for `agentlan up`).
 pub fn running_for(home: &Path) -> bool {
     let Ok(Some(d)) = os::installed() else { return false };
-    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-    d.home == home && os::state().is_ok_and(|s| s.running)
+    d.home == norm(home) && os::state().is_ok_and(|s| s.running)
 }
 
 #[cfg(test)]
@@ -779,7 +816,7 @@ mod tests {
         let d = def();
         let s = render_unit(&d);
         assert!(s.contains("ExecStart=\"/Users/a b/.local/bin/agentlan\" \"--home\" \"/Users/a b/Library/Application Support/dev.agentlan.agentlan\" \"service\" \"run\""), "{s}");
-        assert!(s.contains("Environment=\"PATH=/opt/homebrew/bin:/usr/bin:/odd&<dir>\\\"'%%$$x\""), "% and $ doubled, quote escaped: {s}");
+        assert!(s.contains("Environment=\"PATH=/opt/homebrew/bin:/usr/bin:/odd&<dir>\\\"'%%$x\""), "% doubled, $ literal in Environment=, quote escaped: {s}");
         assert!(s.contains("Restart=on-failure") && s.contains("WantedBy=default.target"), "{s}");
         assert_eq!(parse_unit(&s), Some(d));
         assert_eq!(parse_unit("[Service]\nExecStart=/bin/sh -c true\n"), None);
