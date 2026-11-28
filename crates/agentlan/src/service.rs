@@ -51,6 +51,11 @@ pub fn log_path(home: &Path) -> PathBuf {
     home.join("service.log")
 }
 
+/// Where to read the service's output: the file on macOS, the journal on Linux.
+fn log_hint(home: &Path) -> String {
+    if cfg!(target_os = "linux") { "journalctl --user -u agentlan".into() } else { log_path(home).display().to_string() }
+}
+
 pub async fn cmd(c: ServiceCmd, home: &Path) -> Result<()> {
     match c {
         ServiceCmd::Run => run(home).await,
@@ -244,9 +249,9 @@ async fn install(home: &Path) -> Result<()> {
     let st = os::state()?;
     match ready {
         Ok(addr) => println!("✓ AgentLAN service installed and running (pid {}); the server listens on {addr}", st.pid.map(|p| p.to_string()).unwrap_or("?".into())),
-        Err(e) => bail!("the service was installed but the server didn't answer: {e:#} (see {})", log_path(&def.home).display()),
+        Err(e) => bail!("the service was installed but the server didn't answer: {e:#} (see {})", log_hint(&def.home)),
     }
-    println!("  It starts at login and comes back after a crash. Log: {}", log_path(&def.home).display());
+    println!("  It starts at login and comes back after a crash. Log: {}", log_hint(&def.home));
     if let Some(note) = os::login_note() {
         println!("  {note}");
     }
@@ -293,7 +298,7 @@ async fn restart(if_installed: bool) -> Result<()> {
     }
     let before = os::state()?.pid;
     os::restart()?;
-    let addr = wait_ready(&def.home, before, Duration::from_secs(20)).await.with_context(|| format!("the service didn't come back (see {})", log_path(&def.home).display()))?;
+    let addr = wait_ready(&def.home, before, Duration::from_secs(20)).await.with_context(|| format!("the service didn't come back (see {})", log_hint(&def.home)))?;
     let v = node_version(&def.home).await;
     println!("✓ AgentLAN service restarted; the server listens on {addr}{}", v.map(|v| format!(", this PC's node runs {v}")).unwrap_or_default());
     Ok(())
@@ -321,7 +326,7 @@ async fn status(home: &Path, as_json: bool) -> Result<()> {
         "pid": st.as_ref().and_then(|s| s.pid),
         "server": listen.as_ref().map(|l| json!({"listen": l, "answering": serving})),
         "node": node.as_ref().map(|n| json!({"version": n["version"], "pid": n["pid"], "withServer": n["withHub"]})),
-        "log": def.as_ref().map(|d| log_path(&d.home).display().to_string()),
+        "log": def.as_ref().map(|d| log_hint(&d.home)),
         "loginNote": if def.is_some() { os::login_note() } else { None },
     });
     if as_json {
@@ -353,7 +358,7 @@ async fn status(home: &Path, as_json: bool) -> Result<()> {
     if outdated {
         println!("  ↑ this program is {VERSION}, newer than what runs: `agentlan service restart`");
     }
-    println!("  log: {}", log_path(&def.home).display());
+    println!("  log: {}", log_hint(&def.home));
     if let Some(note) = os::login_note() {
         println!("  {note}");
     }
