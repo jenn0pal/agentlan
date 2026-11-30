@@ -403,7 +403,8 @@ enum AgentCmd {
     /// while (by default the agent expiry, 7 days, after which they'd go on their own).
     /// Profiles made with `agent add` stay; remove those with `agent rm`.
     Prune {
-        /// Idle for at least this many days (0 = every agent without a live session).
+        /// Idle for at least this many days (0 = every one without a live session; right
+        /// after a node restart, open sessions count only once they've made a call).
         #[arg(long)]
         days: Option<f64>,
         /// Only list what would be removed.

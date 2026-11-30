@@ -251,7 +251,7 @@ Agents can't grant themselves worker mode, take a name another live session is u
 - the server and the other PCs forget it within seconds;
 - if it comes back after that, it registers again under a new id.
 
-Agents with a live session are never removed. Profiles you made with `agentlan agent add` (workers included) never expire; only identities agents registered themselves do. To clean up sooner, or remove one agent:
+Agents with a live session are never removed, and worker and script profiles never expire. Profiles you make with `agentlan agent add` from this version on never expire either; only identities agents registered themselves do (an interactive profile added with an older version counts as one of those). To clean up sooner, or remove one agent:
 
 ```bash
 agentlan agent prune --dry-run       # list self-registered agents with no session for 7 days

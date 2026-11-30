@@ -1020,8 +1020,7 @@ impl NodeState {
         if !from_log {
             return Ok(stored);
         }
-        let logged: Option<String> = self.db.query_row("SELECT MAX(ts) FROM activity WHERE agent=?1", params![agent_id], |r| r.get(0))?;
-        Ok(logged.and_then(|s| s.parse::<Ts>().ok()).unwrap_or(stored))
+        Ok(logged_idle_since(&self.db, agent_id)?.and_then(|s| s.parse::<Ts>().ok()).unwrap_or(stored))
     }
 
     /// Why a local agent can't be removed right now, if it can't.
@@ -2373,6 +2372,23 @@ impl NodeState {
     }
 }
 
+/// When an agent was last active per the activity log, but only if its last session there
+/// ended. Otherwise it was attached when the node went down and may still be open: its
+/// adapter re-attaches only on its next call, so the log can't tell it's idle.
+fn logged_idle_since(db: &Connection, agent_id: &str) -> Result<Option<String>> {
+    let last: Option<Option<String>> = db
+        .query_row(
+            "SELECT json_extract(body, '$.status') FROM activity WHERE agent=?1 AND kind='session' ORDER BY seq DESC LIMIT 1",
+            params![agent_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if last.flatten().as_deref() != Some("ended") {
+        return Ok(None);
+    }
+    Ok(db.query_row("SELECT MAX(ts) FROM activity WHERE agent=?1", params![agent_id], |r| r.get(0))?)
+}
+
 /// Drop history nobody needs any more: read (acked) or expired mail received before
 /// `cutoff`, then messages from before it that nothing references any more (with their
 /// send records), hourly loop-guard counters older than `hour_floor`, and the counters of
@@ -2396,8 +2412,29 @@ fn trim_history(db: &Connection, cutoff: &str, hour_floor: i64) -> Result<usize>
 
 #[cfg(test)]
 mod tests {
-    use super::{SCHEMA, canonical_msg_id, trim_history};
+    use super::{SCHEMA, canonical_msg_id, logged_idle_since, trim_history};
     use agentlan_store::rusqlite::{Connection, params};
+
+    #[test]
+    fn the_log_dates_only_sessions_that_ended() {
+        let db = Connection::open_in_memory().unwrap();
+        agentlan_store::migrate(&db, SCHEMA).unwrap();
+        let rows = [
+            ("t1", "session", "ended_cleanly", r#"{"status":"attached"}"#),
+            ("t2", "session", "ended_cleanly", r#"{"status":"ended"}"#),
+            ("t3", "send", "ended_cleanly", "{}"),
+            ("t1", "session", "still_open", r#"{"status":"attached"}"#),
+            ("t2", "send", "still_open", "{}"),
+            ("t1", "send", "no_session", "{}"),
+        ];
+        for (ts, kind, agent, body) in rows {
+            db.execute("INSERT INTO activity(ts, kind, agent, body) VALUES(?1,?2,?3,?4)", params![ts, kind, agent, body]).unwrap();
+        }
+        assert_eq!(logged_idle_since(&db, "ended_cleanly").unwrap().as_deref(), Some("t3"));
+        assert_eq!(logged_idle_since(&db, "still_open").unwrap(), None);
+        assert_eq!(logged_idle_since(&db, "no_session").unwrap(), None);
+        assert_eq!(logged_idle_since(&db, "unknown").unwrap(), None);
+    }
 
     #[test]
     fn trim_keeps_unread_and_recent_mail() {

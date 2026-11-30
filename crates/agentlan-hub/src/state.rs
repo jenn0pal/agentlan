@@ -476,8 +476,8 @@ impl Hub {
             let cutoff = (at - idle).to_rfc3339();
             let silent = self.agent_records("WHERE a.state != 'online' AND COALESCE(m.last_seen, m.enrolled_at) < ?1", Some(&cutoff))?;
             for a in silent {
-                // Workers and scripts are set up by the user and may wait a long time.
-                if !self.conns.contains_key(&a.machine_id) && a.profile.mode == AgentMode::Interactive {
+                // Workers, scripts and profiles made with `agent add` are the user's: they stay.
+                if !self.conns.contains_key(&a.machine_id) && a.profile.mode == AgentMode::Interactive && !a.profile.pinned {
                     self.remove_agent(a)?;
                 }
             }
@@ -919,6 +919,9 @@ mod tests {
         machine(&h, "m_recent", recent);
         h.upsert_profile("m_silent", &prof("s_chat", AgentMode::Interactive)).unwrap();
         h.upsert_profile("m_silent", &prof("s_worker", AgentMode::Worker)).unwrap();
+        let mut mine = prof("s_mine", AgentMode::Interactive);
+        mine.pinned = true;
+        h.upsert_profile("m_silent", &mine).unwrap();
         h.upsert_profile("m_recent", &prof("r_chat", AgentMode::Interactive)).unwrap();
         // Expired and old: goes. Recent: stays. Old and expired but the newest row: stays.
         for (id, created, expires) in [
@@ -949,7 +952,7 @@ mod tests {
 
         h.housekeeping(at).unwrap();
 
-        assert_eq!(col(&h, "SELECT agent_id FROM agents ORDER BY agent_id"), ["r_chat", "s_worker"]);
+        assert_eq!(col(&h, "SELECT agent_id FROM agents ORDER BY agent_id"), ["r_chat", "s_mine", "s_worker"]);
         assert_eq!(retired(&h), ["s_chat"]);
         assert_eq!(col(&h, "SELECT msg_id FROM messages ORDER BY msg_id"), ["m_last", "m_read_today", "m_recent"]);
         assert_eq!(col(&h, "SELECT msg_id FROM deliveries ORDER BY msg_id"), ["m_last", "m_read_today", "m_recent"]);
