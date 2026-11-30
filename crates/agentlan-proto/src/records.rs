@@ -96,6 +96,9 @@ pub struct AgentProfile {
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Made by the user (`agentlan agent add`): never expires; `agentlan agent rm` removes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Network-wide agent record as held by the hub registry.

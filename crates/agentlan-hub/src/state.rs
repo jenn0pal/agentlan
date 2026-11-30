@@ -484,8 +484,10 @@ impl Hub {
         }
         let keep = (at - chrono::Duration::days(HISTORY_DAYS)).to_rfc3339();
         let at = at.to_rfc3339();
-        // The newest message always stays: the log's cursor pages by rowid.
-        let old = "SELECT msg_id FROM messages WHERE created_at < ?1 AND expires_at < ?2 AND rowid < (SELECT MAX(rowid) FROM messages)";
+        // The newest message always stays (the log's cursor pages by rowid), and so does one
+        // whose delivery changed within the window (e.g. an old message read today).
+        let old = "SELECT msg_id FROM messages m WHERE created_at < ?1 AND expires_at < ?2 AND rowid < (SELECT MAX(rowid) FROM messages)
+                   AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id = m.msg_id AND d.updated >= ?1)";
         self.db.execute(&format!("DELETE FROM deliveries WHERE msg_id IN ({old})"), params![keep, at])?;
         self.db.execute(&format!("DELETE FROM messages WHERE msg_id IN ({old})"), params![keep, at])?;
         self.db.execute("DELETE FROM events WHERE ts < ?1 AND seq < (SELECT MAX(seq) FROM events)", params![keep])?;
@@ -611,19 +613,6 @@ impl Hub {
         lifecycle: Vec<agentlan_proto::wire::SessionLifecycle>,
     ) -> Result<()> {
         let mut outcomes = Vec::new();
-        for prof in &profiles {
-            match self.upsert_profile(mid, prof) {
-                Ok(true) => self.emit_agent(EventKind::Updated, &prof.agent_id)?,
-                Ok(_) => {}
-                Err(e) => outcomes.push(SessionOutcome {
-                    agent_id: prof.agent_id.clone(),
-                    session_id: String::new(),
-                    outcome: "rejected".into(),
-                    fence: None,
-                    reason: Some(e.to_string()),
-                }),
-            }
-        }
         for l in &lifecycle {
             debug!("hub: offline session {} for {} ({:?})", l.session_id, l.agent_id, l.reason);
         }
@@ -644,6 +633,20 @@ impl Hub {
         for a in self.agent_records("WHERE a.machine_id=?1 AND a.state != 'online'", Some(mid))? {
             if !have.contains(a.profile.agent_id.as_str()) {
                 self.remove_agent(a)?;
+            }
+        }
+        // Profiles after removals: a new agent may reuse a removed one's name.
+        for prof in &profiles {
+            match self.upsert_profile(mid, prof) {
+                Ok(true) => self.emit_agent(EventKind::Updated, &prof.agent_id)?,
+                Ok(_) => {}
+                Err(e) => outcomes.push(SessionOutcome {
+                    agent_id: prof.agent_id.clone(),
+                    session_id: String::new(),
+                    outcome: "rejected".into(),
+                    fence: None,
+                    reason: Some(e.to_string()),
+                }),
             }
         }
         for sess in &attached {
@@ -870,7 +873,7 @@ mod tests {
     }
 
     fn prof(id: &str, mode: AgentMode) -> AgentProfile {
-        AgentProfile { agent_id: id.into(), name: id.into(), role: "r".into(), project: None, runner: "t".into(), mode, capabilities: vec![], description: None }
+        AgentProfile { agent_id: id.into(), name: id.into(), role: "r".into(), project: None, runner: "t".into(), mode, capabilities: vec![], description: None, pinned: false }
     }
 
     fn col(h: &Hub, sql: &str) -> Vec<String> {
@@ -896,6 +899,15 @@ mod tests {
         h.resync("m1", vec![prof("a_keep", AgentMode::Interactive), prof("a_live", AgentMode::Interactive)], attached, vec![]).unwrap();
         assert_eq!(col(&h, "SELECT agent_id FROM agents ORDER BY agent_id"), ["a_keep", "a_live", "b_other"]);
         assert_eq!(retired(&h), ["a_gone"]);
+
+        // Removed, then a new agent under the same name (new id), already attached: the old
+        // record goes first, so the new one is accepted and its session registered.
+        let mut fresh = prof("a_new", AgentMode::Interactive);
+        fresh.name = "a_keep".into();
+        let attached = vec![AttachedSession { agent_id: "a_new".into(), session_id: "ses_2".into(), since: now() }];
+        h.resync("m1", vec![fresh, prof("a_live", AgentMode::Interactive)], attached, vec![]).unwrap();
+        assert_eq!(col(&h, "SELECT agent_id || '/' || name || '/' || state FROM agents WHERE machine_id='m1' ORDER BY agent_id"), ["a_live/a_live/offline", "a_new/a_keep/online"]);
+        assert!(!h.outq.iter().any(|(_, f)| matches!(f, HubToNode::ResyncAck { outcomes } if outcomes.iter().any(|o| o.outcome == "rejected"))));
     }
 
     #[test]
@@ -909,7 +921,12 @@ mod tests {
         h.upsert_profile("m_silent", &prof("s_worker", AgentMode::Worker)).unwrap();
         h.upsert_profile("m_recent", &prof("r_chat", AgentMode::Interactive)).unwrap();
         // Expired and old: goes. Recent: stays. Old and expired but the newest row: stays.
-        for (id, created, expires) in [("m_old", long_ago, "2026-05-02T00:00:00+00:00"), ("m_recent", recent, "2026-06-01T00:00:00+00:00"), ("m_last", long_ago, long_ago)] {
+        for (id, created, expires) in [
+            ("m_old", long_ago, "2026-05-02T00:00:00+00:00"),
+            ("m_read_today", long_ago, "2026-05-02T00:00:00+00:00"),
+            ("m_recent", recent, "2026-06-01T00:00:00+00:00"),
+            ("m_last", long_ago, long_ago),
+        ] {
             h.db.execute(
                 "INSERT INTO messages(msg_id, from_agent, origin_machine, envelope, remote_count, created_at, expires_at) VALUES(?1,'r_chat','m_recent','{}',1,?2,?3)",
                 params![id, created, expires],
@@ -918,6 +935,7 @@ mod tests {
             h.db.execute("INSERT INTO deliveries(msg_id, recipient, machine_id, pair_seq, state, updated) VALUES(?1,'s_chat','m_silent',1,'acked',?2)", params![id, created])
                 .unwrap();
         }
+        h.db.execute("UPDATE deliveries SET updated=?1 WHERE msg_id='m_read_today'", params![recent]).unwrap();
         for (seq, ts) in [(100, long_ago), (101, recent)] {
             h.db.execute("INSERT INTO events(seq, ts, body) VALUES(?1,?2,'{}')", params![seq, ts]).unwrap();
         }
@@ -933,8 +951,8 @@ mod tests {
 
         assert_eq!(col(&h, "SELECT agent_id FROM agents ORDER BY agent_id"), ["r_chat", "s_worker"]);
         assert_eq!(retired(&h), ["s_chat"]);
-        assert_eq!(col(&h, "SELECT msg_id FROM messages ORDER BY msg_id"), ["m_last", "m_recent"]);
-        assert_eq!(col(&h, "SELECT msg_id FROM deliveries ORDER BY msg_id"), ["m_last", "m_recent"]);
+        assert_eq!(col(&h, "SELECT msg_id FROM messages ORDER BY msg_id"), ["m_last", "m_read_today", "m_recent"]);
+        assert_eq!(col(&h, "SELECT msg_id FROM deliveries ORDER BY msg_id"), ["m_last", "m_read_today", "m_recent"]);
         assert_eq!(col(&h, "SELECT CAST(seq AS TEXT) FROM events WHERE seq <= 101 ORDER BY seq"), ["101"]);
         assert_eq!(col(&h, "SELECT msg_id FROM journal"), ["j_new"]);
         assert_eq!(col(&h, "SELECT token_hash FROM invites ORDER BY token_hash"), ["i_open", "i_used"]);

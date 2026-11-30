@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS activity(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TE
   agent TEXT, msg_id TEXT, thread_id TEXT, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS activity_thread ON activity(thread_id);
 CREATE INDEX IF NOT EXISTS activity_ts ON activity(ts);
-CREATE TABLE IF NOT EXISTS agent_seen(agent_id TEXT PRIMARY KEY, ts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_seen(agent_id TEXT PRIMARY KEY, ts TEXT NOT NULL, guessed INTEGER NOT NULL DEFAULT 0);
 "#;
 
 /// How long and how much activity history a node keeps (`agentlan log`).
@@ -333,6 +333,8 @@ impl NodeState {
                 info!("node: stopping (requested over IPC)");
                 self.activity("node", None, None, json!({"status": "stopped"}));
                 self.flush_activity();
+                self.touch_live();
+                self.flush_seen();
                 // Stop running wakes (dropping a wake kills its agent process).
                 for (_, (_, h)) in self.wake_inflight.drain() {
                     h.abort();
@@ -855,6 +857,7 @@ impl NodeState {
     fn tick(&mut self) {
         let now_i = Instant::now();
         self.flush_activity();
+        self.flush_seen();
         if now_i.duration_since(self.activity_pruned) >= Duration::from_secs(60) {
             self.activity_pruned = now_i;
             self.prune_activity();
@@ -955,9 +958,18 @@ impl NodeState {
     // ------------------------------------------------------------------ housekeeping
 
     /// Note that a local agent was active just now (a session starting or ending, or an
-    /// operation as it). Written on the next housekeeping run.
+    /// operation as it). Written on the next tick.
     fn touch(&mut self, agent_id: &str) {
         self.seen_dirty.insert(agent_id.to_string(), now());
+    }
+
+    /// Agents with a live session count as active now (checkpointed hourly and on stop, so a
+    /// restart never makes a long, quiet session look idle).
+    fn touch_live(&mut self) {
+        let ids: Vec<String> = self.sessions.keys().cloned().collect();
+        for id in ids {
+            self.touch(&id);
+        }
     }
 
     fn flush_seen(&mut self) {
@@ -968,7 +980,9 @@ impl NodeState {
         let r = (|| -> Result<()> {
             let tx = self.db.unchecked_transaction()?;
             {
-                let mut st = tx.prepare_cached("INSERT INTO agent_seen(agent_id, ts) VALUES(?1,?2) ON CONFLICT(agent_id) DO UPDATE SET ts=MAX(ts, excluded.ts)")?;
+                let mut st = tx.prepare_cached(
+                    "INSERT INTO agent_seen(agent_id, ts, guessed) VALUES(?1,?2,0) ON CONFLICT(agent_id) DO UPDATE SET ts=MAX(ts, excluded.ts), guessed=0",
+                )?;
                 for (a, t) in &rows {
                     st.execute(params![a, t.to_rfc3339()])?;
                 }
@@ -984,36 +998,59 @@ impl NodeState {
         }
     }
 
-    /// When a local agent was last active. One with no record yet counts from its latest
-    /// activity-log entry, or from now: missing data never makes an agent expire.
-    fn last_seen(&self, agent_id: &str) -> Result<Ts> {
+    /// When a local agent was last active. One never seen by this version starts its clock
+    /// now (recorded as a guess): missing data never makes an agent expire on its own.
+    /// With `from_log` (`agent prune`, which the user asked for), a guess is replaced by the
+    /// agent's latest activity-log row when there is one.
+    fn last_seen(&self, agent_id: &str, from_log: bool) -> Result<Ts> {
         if let Some(t) = self.seen_dirty.get(agent_id) {
             return Ok(*t);
         }
-        let stored: Option<String> = self.db.query_row("SELECT ts FROM agent_seen WHERE agent_id=?1", params![agent_id], |r| r.get(0)).optional()?;
-        if let Some(t) = stored.and_then(|s| s.parse::<Ts>().ok()) {
-            return Ok(t);
+        let stored: Option<(String, bool)> =
+            self.db.query_row("SELECT ts, guessed FROM agent_seen WHERE agent_id=?1", params![agent_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))).optional()?;
+        let stored = match stored.and_then(|(t, g)| Some((t.parse::<Ts>().ok()?, g))) {
+            Some((t, false)) => return Ok(t),
+            Some((t, true)) => t,
+            None => {
+                let t = now();
+                self.db.execute("INSERT OR REPLACE INTO agent_seen(agent_id, ts, guessed) VALUES(?1,?2,1)", params![agent_id, t.to_rfc3339()])?;
+                t
+            }
+        };
+        if !from_log {
+            return Ok(stored);
         }
         let logged: Option<String> = self.db.query_row("SELECT MAX(ts) FROM activity WHERE agent=?1", params![agent_id], |r| r.get(0))?;
-        let t = logged.and_then(|s| s.parse::<Ts>().ok()).unwrap_or_else(now);
-        self.db.execute("INSERT OR REPLACE INTO agent_seen(agent_id, ts) VALUES(?1,?2)", params![agent_id, t.to_rfc3339()])?;
-        Ok(t)
+        Ok(logged.and_then(|s| s.parse::<Ts>().ok()).unwrap_or(stored))
     }
 
-    /// Local agents idle since `cutoff` (`None`: every one without a session). Only
-    /// interactive agents with no live session or running wake: worker and script
-    /// profiles are set up by the user and may wait a long time to be woken.
-    fn idle_agents(&mut self, cutoff: Option<Ts>) -> Result<Vec<(AgentProfile, Ts)>> {
+    /// Why a local agent can't be removed right now, if it can't.
+    fn busy_reason(&self, agent_id: &str) -> Result<Option<&'static str>> {
+        if self.sessions.contains_key(agent_id) || self.wake_inflight.contains_key(agent_id) {
+            return Ok(Some("it has a live session"));
+        }
+        if self.waiters.iter().any(|w| w.agent == agent_id) || self.conns.values().any(|c| c.watch.as_ref().is_some_and(|w| w.as_deref() == Some(agent_id))) {
+            return Ok(Some("something is waiting on it"));
+        }
+        let queued: Option<i64> = self
+            .db
+            .query_row("SELECT 1 FROM outbox o JOIN sent s ON s.msg_id = o.msg_id WHERE s.sender=?1 LIMIT 1", params![agent_id], |r| r.get(0))
+            .optional()?;
+        Ok(queued.map(|_| "it has mail still queued for the server"))
+    }
+
+    /// Local agents idle since `cutoff` (`None`: every one not in use). Only identities agents
+    /// registered themselves: profiles made with `agentlan agent add` (workers included) are
+    /// the user's and never expire.
+    fn idle_agents(&mut self, cutoff: Option<Ts>, from_log: bool) -> Result<Vec<(AgentProfile, Ts)>> {
         self.flush_seen();
-        let cands: Vec<AgentProfile> = self
-            .profiles
-            .iter()
-            .filter(|p| p.mode == AgentMode::Interactive && !self.sessions.contains_key(&p.agent_id) && !self.wake_inflight.contains_key(&p.agent_id))
-            .cloned()
-            .collect();
+        let cands: Vec<AgentProfile> = self.profiles.iter().filter(|p| p.mode == AgentMode::Interactive && !p.pinned).cloned().collect();
         let mut out = vec![];
         for p in cands {
-            let t = self.last_seen(&p.agent_id)?;
+            if self.busy_reason(&p.agent_id)?.is_some() {
+                continue;
+            }
+            let t = self.last_seen(&p.agent_id, from_log)?;
             if cutoff.is_none_or(|c| t <= c) {
                 out.push((p, t));
             }
@@ -1021,11 +1058,17 @@ impl NodeState {
         Ok(out)
     }
 
-    /// Remove local agents (never one with a live session): profile, unread mail and wake
-    /// setup. The server learns on the next resync, so with `resync` the link reconnects
-    /// (one resync for the whole batch; sessions carry on across it).
+    /// Remove local agents not in use: profile, unread mail and wake setup. The server
+    /// learns on the next resync, so with `resync` the link reconnects (one resync for the
+    /// whole batch; sessions carry on across it).
     fn forget(&mut self, ids: &HashSet<String>, reason: &str, resync: bool) -> Result<Vec<AgentProfile>> {
-        let ids: HashSet<String> = ids.iter().filter(|id| !self.sessions.contains_key(*id) && !self.wake_inflight.contains_key(*id)).cloned().collect();
+        let mut free = HashSet::new();
+        for id in ids {
+            if self.busy_reason(id)?.is_none() {
+                free.insert(id.clone());
+            }
+        }
+        let ids = free;
         if ids.is_empty() {
             return Ok(vec![]);
         }
@@ -1037,6 +1080,8 @@ impl NodeState {
         if removed.is_empty() {
             return Ok(removed);
         }
+        // From here on the agents are gone; the rest is cleanup (leftover mail is also swept
+        // by housekeeping), so a failure is logged, never left half-done.
         if crate::load_wake(&self.home).is_ok_and(|w| w.workers.keys().any(|id| ids.contains(id)))
             && let Err(e) = crate::update_wake(&self.home, |w| {
                 w.workers.retain(|id, _| !ids.contains(id));
@@ -1045,12 +1090,18 @@ impl NodeState {
         {
             warn!("node: couldn't drop the wake setup of removed agents: {e:#}");
         }
-        let tx = self.db.unchecked_transaction()?;
-        for p in &removed {
-            tx.execute("DELETE FROM inbox WHERE agent_id=?1", params![p.agent_id])?;
-            tx.execute("DELETE FROM agent_seen WHERE agent_id=?1", params![p.agent_id])?;
+        let r = (|| -> Result<()> {
+            let tx = self.db.unchecked_transaction()?;
+            for p in &removed {
+                tx.execute("DELETE FROM inbox WHERE agent_id=?1", params![p.agent_id])?;
+                tx.execute("DELETE FROM agent_seen WHERE agent_id=?1", params![p.agent_id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            warn!("node: couldn't clear the mail of removed agents (housekeeping retries): {e:#}");
         }
-        tx.commit()?;
         for p in &removed {
             let id = &p.agent_id;
             self.seen_dirty.remove(id);
@@ -1058,11 +1109,6 @@ impl NodeState {
             self.wake_due.remove(id);
             self.wake_again.remove(id);
             self.wake_finished.remove(id);
-            // Waits as this agent without a session (`as`) end with it.
-            let conns: Vec<u64> = self.waiters.iter().filter(|w| &w.agent == id).map(|w| w.conn).collect();
-            for c in conns {
-                self.cancel_waiters(Some(c), id);
-            }
             let handle = self.handle_of(p);
             let mut rec = self.local_record(p);
             rec.state = PresenceState::Retired;
@@ -1081,7 +1127,7 @@ impl NodeState {
     /// Remove agents idle past the expiry (`AGENTLAN_AGENT_EXPIRY_DAYS`, default 7 days).
     fn expire_idle(&mut self, resync: bool) {
         let Some(idle) = agentlan_proto::agent_expiry() else { return };
-        let r = self.idle_agents(Some(now() - idle)).and_then(|list| {
+        let r = self.idle_agents(Some(now() - idle), false).and_then(|list| {
             let ids: HashSet<String> = list.into_iter().map(|(p, _)| p.agent_id).collect();
             self.forget(&ids, "expired", resync)
         });
@@ -1090,12 +1136,23 @@ impl NodeState {
         }
     }
 
-    /// Hourly: expire idle agents, then trim history older than the history window.
+    /// Hourly: checkpoint live sessions, expire idle agents, then trim history older than
+    /// the history window and mail left behind by removed agents.
     fn housekeeping(&mut self) {
+        self.touch_live();
         self.flush_seen();
         self.expire_idle(true);
         let cutoff = (now() - chrono::Duration::days(ACTIVITY_DAYS)).to_rfc3339();
-        match trim_history(&self.db, &cutoff, now().timestamp() / 3600 - 48) {
+        let ids: Vec<&str> = self.profiles.iter().map(|p| p.agent_id.as_str()).collect();
+        let r = trim_history(&self.db, &cutoff, now().timestamp() / 3600 - 48).and_then(|n| {
+            // Mail for agents this PC no longer has can never be read (an empty list means the
+            // profiles couldn't be trusted, so nothing is swept then).
+            if ids.is_empty() {
+                return Ok(n);
+            }
+            Ok(n + self.db.execute("DELETE FROM inbox WHERE agent_id NOT IN (SELECT value FROM json_each(?1))", params![serde_json::to_string(&ids)?])?)
+        });
+        match r {
             Ok(0) => {}
             Ok(n) => debug!("node: trimmed {n} old history row(s)"),
             Err(e) => warn!("node: trimming old history failed: {e:#}"),
@@ -1112,17 +1169,17 @@ impl NodeState {
                 Some(d) => Some(now() - chrono::Duration::milliseconds((d.min(36_500.0) * 86_400_000.0) as i64)),
                 None => Some(now() - agentlan_proto::agent_expiry().unwrap_or_else(|| chrono::Duration::days(agentlan_proto::AGENT_EXPIRY_DAYS as i64))),
             };
-            self.idle_agents(cutoff)?.into_iter().map(|(p, t)| (p, Some(t))).collect()
+            self.idle_agents(cutoff, true)?.into_iter().map(|(p, t)| (p, Some(t))).collect()
         } else {
             let mut v: Vec<(AgentProfile, Option<Ts>)> = vec![];
             for n in &names {
                 match self.find_local(n) {
                     None => unknown.push(n.clone()),
-                    Some(p) if self.sessions.contains_key(&p.agent_id) || self.wake_inflight.contains_key(&p.agent_id) => {
-                        kept.push(json!({"handle": self.handle_of(&p), "reason": "it has a live session"}));
-                    }
                     Some(p) if v.iter().any(|(q, _)| q.agent_id == p.agent_id) => {}
-                    Some(p) => v.push((p, None)),
+                    Some(p) => match self.busy_reason(&p.agent_id)? {
+                        Some(why) => kept.push(json!({"handle": self.handle_of(&p), "reason": why})),
+                        None => v.push((p, None)),
+                    },
                 }
             }
             v
@@ -1756,6 +1813,7 @@ impl NodeState {
                         mode: AgentMode::Interactive,
                         capabilities: vec![],
                         description,
+                        pinned: false,
                     };
                     pf.agents.push(p.clone());
                     return Ok(Ok((p, true)));

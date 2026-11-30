@@ -399,9 +399,9 @@ enum AgentCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Remove this PC's agents that have had no session for a while (by default the agent
-    /// expiry, 7 days, after which they'd go on their own). Worker and script profiles stay;
-    /// remove those with `agent rm`.
+    /// Remove this PC's agents that registered themselves and have had no session for a
+    /// while (by default the agent expiry, 7 days, after which they'd go on their own).
+    /// Profiles made with `agent add` stay; remove those with `agent rm`.
     Prune {
         /// Idle for at least this many days (0 = every agent without a live session).
         #[arg(long)]
@@ -927,7 +927,7 @@ async fn forget_agents(home: &Path, names: Vec<String>, days: Option<f64>, dry_r
         } else {
             s.push_str(&match (dry_run, agents.len()) {
                 (true, n) => format!("Would remove {n} agent(s) from this PC:\n"),
-                (false, n) => format!("✓ Removed {n} agent(s) from this PC (the server and other PCs drop them within seconds):\n"),
+                (false, n) => format!("✓ Removed {n} agent(s) from this PC. The server and other PCs drop them when it next syncs (a server running an older AgentLAN keeps listing them until it is updated):\n"),
             });
             for a in &agents {
                 let seen = a["lastSeen"].as_str().and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok()).map(|t| format!("  (last active {})", ago(t))).unwrap_or_default();

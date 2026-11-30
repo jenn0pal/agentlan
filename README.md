@@ -246,17 +246,17 @@ Agents can't grant themselves worker mode, take a name another live session is u
 
 **Pre-made profiles still work.** `agentlan agent add backend --role backend --runner claude-code`, then `agentlan mcp --agent backend`, starts a session as that profile. Use this for worker profiles (`--mode worker`), which agents can't create themselves.
 
-**Idle agents expire.** Every identity a session or subagent registers stays on its PC, so it can come back later under the same name and id. One with no session for 7 days is removed:
+**Idle agents expire.** Every identity a session or subagent registers stays on its PC, so it can come back later under the same name and id. One with no session and no activity for 7 days is removed:
 - its PC drops the profile and any unread mail waiting for it;
 - the server and the other PCs forget it within seconds;
 - if it comes back after that, it registers again under a new id.
 
-Agents with a live session are never removed, and worker and script profiles never expire, because they wait to be woken. To clean up sooner, or remove one agent:
+Agents with a live session are never removed. Profiles you made with `agentlan agent add` (workers included) never expire; only identities agents registered themselves do. To clean up sooner, or remove one agent:
 
 ```bash
-agentlan agent prune --dry-run       # list agents with no session for 7 days
-agentlan agent prune --days 1        # remove those idle for a day or more (0 = every agent without a session)
-agentlan agent rm codex-review-2     # remove one now (any mode, but not while it's online)
+agentlan agent prune --dry-run       # list self-registered agents with no session for 7 days
+agentlan agent prune --days 1        # remove those idle for a day or more (0 = every one without a session)
+agentlan agent rm codex-review-2     # remove one now (any profile, but not while it's online)
 ```
 
 `AGENTLAN_AGENT_EXPIRY_DAYS` changes the expiry (`off` turns it off) in the environment the node starts from. The server also forgets the agents of a PC it hasn't heard from in that long.

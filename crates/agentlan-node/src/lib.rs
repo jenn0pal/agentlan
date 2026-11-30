@@ -122,6 +122,7 @@ pub fn add_agent(home: &Path, name: &str, role: &str, project: Option<String>, r
             mode,
             capabilities: vec![],
             description: None,
+            pinned: true,
         };
         pf.agents.push(prof.clone());
         Ok(prof)
