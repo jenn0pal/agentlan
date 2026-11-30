@@ -1292,3 +1292,22 @@ Where the code differs from this spec, and why:
   - the loop guard still applies;
   - `AGENTLAN_LIVE=off` disables it.
 
+## 17. Agent expiry and housekeeping
+
+Before this, nothing was ever deleted: every identity a session or subagent registered stayed on its PC and on the server (34 one-off Codex subagents in two days on the Mac), and the server kept every message, delivery and event.
+
+- **Who decides:** each node owns its agents (`profiles.json`) and re-sends all of them on every resync, so removal starts on the node.
+  - **Last seen:** a new `agent_seen` table, stamped when a session starts or ends and on any operation as the agent (including `as`, without a session). It's written on the hourly run. An agent with no record counts from its latest activity-log row, or from now: missing data never makes an agent expire.
+  - **Expiry:** hourly, and before each resync, interactive agents with no live session or running wake, idle for `AGENTLAN_AGENT_EXPIRY_DAYS` (default 7; fractions allowed; `0`/`off` disables), are removed. Worker and script profiles never expire.
+  - **Removal:** the profile (under the profile lock), the agent's inbox rows (its unread mail), its wake setup and its waits. Then one reconnect per batch, so the resync tells the server; sessions carry on across it.
+  - **CLI:** `agentlan agent prune [--days N] [--dry-run]` and `agentlan agent rm NAME…`, through a new IPC op (`ForgetAgents`) so the running node does it. An older node that doesn't know the op gets a clear error; the CLI never edits `profiles.json` under a live node.
+- **Server:** no protocol change (an unknown frame or event kind would drop the link on older peers).
+  - **On resync:** agents of that PC that it no longer sends and that aren't attached are deleted, and a `Retired` event goes out with the record. Older nodes hide `retired` records; newer ones drop them. A fresh snapshot no longer has them.
+  - **Silent PCs:** agents of a PC not heard from within the same expiry (and not connected) are deleted the same way, except worker and script profiles. An older node that comes back re-adds its agents as offline.
+  - **Hard delete,** not `retired=1`, which would reject the id forever if it came back.
+- **History (hourly):**
+  - **Node:** read (`acked`) or expired mail older than 14 days; then messages older than that which no inbox or outbox row references, with their `sent` and `request_recipients` rows; hourly loop-guard counters older than two days; thread counters whose thread has no messages left. Unread (`stored`) and shown-but-unacknowledged (`surfaced`) mail stays.
+  - **Server:** messages that are both expired and older than 14 days (the server's `agentlan log` reads them), with their deliveries, but never the newest row, because the log pages by rowid; events older than 14 days (never the newest); journal entries older than 14 days; unused invites past their expiry.
+  - Deliveries to a removed agent are not cascaded; they age out with their messages. In the server's log, such an old delivery shows the raw `agt_…` id.
+- **Tests:** unit tests for trimming on both sides and for removal on resync and for silent PCs; an end-to-end test across two PCs (dry run, refusing a live agent, prune, rm of a worker, the other PC and a fresh snapshot forgetting them, mail to a removed agent refused, and expiry on its own with a short expiry).
+

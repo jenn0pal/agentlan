@@ -391,6 +391,27 @@ enum AgentCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Remove agents from this PC (not one with a live session). Their unread mail goes
+    /// with them, and the server and other PCs forget them.
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove this PC's agents that have had no session for a while (by default the agent
+    /// expiry, 7 days, after which they'd go on their own). Worker and script profiles stay;
+    /// remove those with `agent rm`.
+    Prune {
+        /// Idle for at least this many days (0 = every agent without a live session).
+        #[arg(long)]
+        days: Option<f64>,
+        /// Only list what would be removed.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn default_home() -> PathBuf {
@@ -615,6 +636,13 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                         println!("{:<28} {:<14} role={:<10} runner={:<12} project={}", p.agent_id, p.name, p.role, p.runner, p.project.unwrap_or_else(|| "-".into()));
                     }
                 }
+            }
+            AgentCmd::Rm { names, json } => forget_agents(home, names, None, false, json).await?,
+            AgentCmd::Prune { days, dry_run, json } => {
+                if days.is_some_and(|d| !d.is_finite() || d < 0.0) {
+                    bail!("--days must be 0 or more");
+                }
+                forget_agents(home, vec![], days, dry_run, json).await?
             }
         },
         Cmd::Status { json } => {
@@ -871,6 +899,65 @@ async fn node_running(home: &Path) -> bool {
         Ok(name) => Stream::connect(name).await.is_ok(),
         Err(_) => false,
     }
+}
+
+/// `agentlan agent rm` / `prune`. This PC's node does it: it owns the profiles and tells
+/// the server, so it must be running (and new enough to know the operation).
+async fn forget_agents(home: &Path, names: Vec<String>, days: Option<f64>, dry_run: bool, json: bool) -> Result<()> {
+    if !node_running(home).await {
+        bail!("this PC's node isn't running; start it with `agentlan connect` (or `agentlan up` on the server PC) and try again");
+    }
+    let check = agentlan_node::refresh_outdated(home).await;
+    let explicit = !names.is_empty();
+    let v = match call(home, IpcOp::ForgetAgents { names, idle_days: days, dry_run }).await {
+        Ok(v) => v,
+        Err(e) if e.to_string().contains("unknown variant") => {
+            let why = check.note().unwrap_or_else(|| "This PC's node is an older version.".into());
+            bail!("this PC's node can't remove agents yet. {why}");
+        }
+        Err(e) => return Err(e),
+    };
+    print_value(&v, json, |v| {
+        let agents = v["agents"].as_array().cloned().unwrap_or_default();
+        let mut s = String::new();
+        if agents.is_empty() {
+            if !explicit {
+                s.push_str("No agents to remove.\n");
+            }
+        } else {
+            s.push_str(&match (dry_run, agents.len()) {
+                (true, n) => format!("Would remove {n} agent(s) from this PC:\n"),
+                (false, n) => format!("✓ Removed {n} agent(s) from this PC (the server and other PCs drop them within seconds):\n"),
+            });
+            for a in &agents {
+                let seen = a["lastSeen"].as_str().and_then(|t| t.parse::<chrono::DateTime<chrono::Utc>>().ok()).map(|t| format!("  (last active {})", ago(t))).unwrap_or_default();
+                s.push_str(&format!("  {}{seen}\n", a["handle"].as_str().unwrap_or("?")));
+            }
+        }
+        for k in v["kept"].as_array().cloned().unwrap_or_default() {
+            s.push_str(&format!("  kept {}: {}\n", k["handle"].as_str().unwrap_or("?"), k["reason"].as_str().unwrap_or("?")));
+        }
+        for u in v["unknown"].as_array().cloned().unwrap_or_default() {
+            s.push_str(&format!("  no agent '{}' on this PC (see `agentlan agent ls`)\n", u.as_str().unwrap_or("?")));
+        }
+        s.trim_end().to_string()
+    });
+    if explicit && v["agents"].as_array().is_none_or(|a| a.is_empty()) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// "3 days ago", "5 hours ago", "just now".
+fn ago(t: chrono::DateTime<chrono::Utc>) -> String {
+    let d = chrono::Utc::now() - t;
+    let (n, unit) = match (d.num_days(), d.num_hours(), d.num_minutes()) {
+        (d, _, _) if d >= 1 => (d, "day"),
+        (_, h, _) if h >= 1 => (h, "hour"),
+        (_, _, m) if m >= 1 => (m, "minute"),
+        _ => return "just now".into(),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 fn print_value(v: &Value, json: bool, human: impl Fn(&Value) -> String) {

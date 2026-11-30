@@ -246,6 +246,21 @@ Agents can't grant themselves worker mode, take a name another live session is u
 
 **Pre-made profiles still work.** `agentlan agent add backend --role backend --runner claude-code`, then `agentlan mcp --agent backend`, starts a session as that profile. Use this for worker profiles (`--mode worker`), which agents can't create themselves.
 
+**Idle agents expire.** Every identity a session or subagent registers stays on its PC, so it can come back later under the same name and id. One with no session for 7 days is removed:
+- its PC drops the profile and any unread mail waiting for it;
+- the server and the other PCs forget it within seconds;
+- if it comes back after that, it registers again under a new id.
+
+Agents with a live session are never removed, and worker and script profiles never expire, because they wait to be woken. To clean up sooner, or remove one agent:
+
+```bash
+agentlan agent prune --dry-run       # list agents with no session for 7 days
+agentlan agent prune --days 1        # remove those idle for a day or more (0 = every agent without a session)
+agentlan agent rm codex-review-2     # remove one now (any mode, but not while it's online)
+```
+
+`AGENTLAN_AGENT_EXPIRY_DAYS` changes the expiry (`off` turns it off) in the environment the node starts from. The server also forgets the agents of a PC it hasn't heard from in that long.
+
 **Annotations.** Tools carry MCP hints:
 - read-only: `whoami`, `list_agents`, `list_machines`;
 - local only: `register`, `leave`, `setup`, `inbox`, `wait_for_message`, `ack`;
@@ -328,6 +343,7 @@ agentlan log --json               # one JSON object per line, for scripts
 ```
 
 - **Where the record lives:** each PC keeps its own activity record for 14 days, at most 100,000 entries.
+- **Housekeeping:** once an hour, each PC drops read mail older than 14 days, and the server drops expired messages and old events past the same 14 days. Unread mail stays until it's read, or until its agent is removed.
 - **Other PCs:** whether an agent on another PC has seen or handled a message is known only to the server, so it shows in `--network` there.
 - **Message text** appears only with `--body`.
 - **Peer-written text** has control characters stripped before it reaches the terminal.
@@ -432,7 +448,7 @@ AgentLAN works across a tailnet: the same PCs, or PCs at different sites, with n
 | | |
 |---|---|
 | **Data directory** | The per-user app-data folder by default (`--home DIR` or `AGENTLAN_HOME` overrides it). It holds `hub/` (`hub.key`, `hub.json`, `hub.db`) and `node/` (`node.key`, `node.json`, `profiles.json`, `node.db`, plus the IPC socket). |
-| **Environment variables** | `AGENTLAN_LOG` (log level), `AGENTLAN_HEARTBEAT_MS`, `AGENTLAN_LEASE_MS`, `AGENTLAN_BACKOFF_MAX_MS` |
+| **Environment variables** | `AGENTLAN_LOG` (log level), `AGENTLAN_HEARTBEAT_MS`, `AGENTLAN_LEASE_MS`, `AGENTLAN_BACKOFF_MAX_MS`, `AGENTLAN_AGENT_EXPIRY_DAYS` (default 7; `off` disables) |
 
 ## Project layout
 
