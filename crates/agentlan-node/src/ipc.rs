@@ -15,7 +15,12 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 use crate::state::NCmd;
 
 const MAX_LINE: usize = 2 << 20;
-const MAX_CONNECTIONS: usize = 128;
+/// Open client connections (each live session holds one). Past this, new clients get a
+/// BUSY error instead of waiting, so `agentlan node status` / `stop` never hang.
+const MAX_CONNECTIONS: usize = 512;
+/// Turned-away clients being told why, at most.
+const MAX_REFUSING: usize = 32;
+const REFUSE_WAIT: Duration = Duration::from_secs(2);
 const OUTBOUND_QUEUE: usize = 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
 static CONN: AtomicU64 = AtomicU64::new(1);
@@ -180,23 +185,56 @@ pub fn listen(home: &Path) -> Result<Listener> {
 }
 
 pub async fn serve(listener: Listener, cmd: mpsc::UnboundedSender<NCmd>) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    serve_with(listener, cmd, MAX_CONNECTIONS).await
+}
+
+async fn serve_with(listener: Listener, cmd: mpsc::UnboundedSender<NCmd>, max: usize) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(max));
+    let refusing = Arc::new(Semaphore::new(MAX_REFUSING));
     loop {
-        let permit = slots.clone().acquire_owned().await?;
         let conn = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("node: ipc accept failed: {e}");
-                drop(permit);
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
         };
-        let cmd = cmd.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            handle(conn, cmd).await;
-        });
+        match slots.clone().try_acquire_owned() {
+            Ok(permit) => {
+                let cmd = cmd.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle(conn, cmd).await;
+                });
+            }
+            Err(_) => {
+                tracing::warn!("node: {max} IPC connections open; turning a new client away");
+                // Answer its first request (so it sees why) unless too many are being refused.
+                if let Ok(r) = refusing.clone().try_acquire_owned() {
+                    tokio::spawn(async move {
+                        let _r = r;
+                        let _ = tokio::time::timeout(REFUSE_WAIT, refuse(conn, max)).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Reply BUSY to a turned-away client's first request, then close.
+async fn refuse(conn: Stream, max: usize) {
+    let mut rd = BufReader::new(&conn);
+    let mut line = String::new();
+    let id = match rd.read_line(&mut line).await {
+        Ok(n) if n > 0 => serde_json::from_str::<serde_json::Value>(line.trim()).ok().and_then(|v| v["id"].as_u64()).unwrap_or(0),
+        _ => 0,
+    };
+    let msg = format!("the agentlan node already has {max} connections open; close some agent sessions and try again");
+    if let Ok(mut out) = serde_json::to_vec(&err(id, "BUSY", &msg)) {
+        out.push(b'\n');
+        let _ = (&conn).write_all(&out).await;
+        let _ = (&conn).flush().await;
     }
 }
 
@@ -342,6 +380,34 @@ mod tests {
         let client = Stream::connect(name).await.unwrap();
         drop(client);
         assert!(accept.await.unwrap().is_ok());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_full_node_answers_busy_instead_of_hanging() {
+        let home = std::env::temp_dir().join(format!("agl-ipc-busy-{}", std::process::id()));
+        std::fs::create_dir_all(crate::node_dir(&home)).unwrap();
+        let listener = listen(&home).unwrap();
+        let name = || crate::ipc_name(&home).unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let srv = tokio::spawn(serve_with(listener, cmd_tx, 1));
+        let next_cmd = async |rx: &mut mpsc::UnboundedReceiver<NCmd>| tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+
+        let first = Stream::connect(name()).await.unwrap();
+        assert!(matches!(next_cmd(&mut cmd_rx).await, NCmd::IpcOpen { .. }));
+
+        let second = Stream::connect(name()).await.unwrap();
+        (&second).write_all(b"{\"id\":7,\"op\":\"status\"}\n").await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), BufReader::new(&second).read_line(&mut line)).await.unwrap().unwrap();
+        let resp: IpcResponse = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!((resp.id, resp.ok, resp.error.unwrap().code.as_str()), (7, false, "BUSY"));
+
+        drop(first);
+        assert!(matches!(next_cmd(&mut cmd_rx).await, NCmd::IpcClose { .. }));
+        let _third = Stream::connect(name()).await.unwrap();
+        assert!(matches!(next_cmd(&mut cmd_rx).await, NCmd::IpcOpen { .. }), "a freed slot is reused");
+        srv.abort();
         let _ = std::fs::remove_dir_all(&home);
     }
 
