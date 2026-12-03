@@ -85,7 +85,7 @@ const RESEND: Duration = Duration::from_secs(10);
 const FRAME_HEADROOM: usize = 8 * 1024;
 
 pub enum NCmd {
-    IpcOpen { conn: u64, tx: mpsc::UnboundedSender<IpcOut> },
+    IpcOpen { conn: u64, tx: mpsc::Sender<IpcOut>, kill: std::sync::Arc<tokio::sync::Notify> },
     IpcClose { conn: u64 },
     Ipc { conn: u64, req: IpcRequest },
     HubUp { tx: mpsc::Sender<NodeToHub> },
@@ -143,7 +143,8 @@ struct Session {
 }
 
 struct Conn {
-    tx: mpsc::UnboundedSender<IpcOut>,
+    tx: mpsc::Sender<IpcOut>,
+    kill: std::sync::Arc<tokio::sync::Notify>,
     attached: Option<String>,
     /// None = not watching; Some(None) = all local agents; Some(Some(id)) = one agent.
     watch: Option<Option<String>>,
@@ -350,8 +351,8 @@ impl NodeState {
 
     fn handle(&mut self, c: NCmd) -> Result<()> {
         match c {
-            NCmd::IpcOpen { conn, tx } => {
-                self.conns.insert(conn, Conn { tx, attached: None, watch: None });
+            NCmd::IpcOpen { conn, tx, kill } => {
+                self.conns.insert(conn, Conn { tx, kill, attached: None, watch: None });
             }
             NCmd::IpcClose { conn } => {
                 if let Some(agent) = self.conns.get(&conn).and_then(|c| c.attached.clone()) {
@@ -410,8 +411,11 @@ impl NodeState {
     // ------------------------------------------------------------------ helpers
 
     fn reply(&self, conn: u64, out: IpcOut) {
-        if let Some(c) = self.conns.get(&conn) {
-            let _ = c.tx.send(out);
+        if let Some(c) = self.conns.get(&conn)
+            && let Err(mpsc::error::TrySendError::Full(_)) = c.tx.try_send(out)
+        {
+            warn!("node: outbound IPC queue to conn {conn} full; dropping client");
+            c.kill.notify_one();
         }
     }
 
