@@ -1292,3 +1292,74 @@ Where the code differs from this spec, and why:
   - the loop guard still applies;
   - `AGENTLAN_LIVE=off` disables it.
 
+
+## 16. Background service (v0.3, design)
+
+**Problem:** the server lives in a terminal. The server PC needs `agentlan up` open, so a restart or a closed window takes every agent offline until someone starts it again. Other PCs already start their node on demand (the first agent's `connect`), and the hub keeps their mail meanwhile.
+
+**Goal (v1):** `agentlan service install` once on the server PC. The server then starts at login and comes back after a crash, with no admin rights. Ship macOS and Linux first; Windows follows once a mechanism is tested on a real PC (§16.4).
+
+### 16.1 Commands
+- **`agentlan service install`:**
+  - **Where it runs:** the server PC (it needs `hub/hub.json`). Other PCs get a clear message that they don't need it.
+  - **What it writes:** the login-item definition for this user, pointing at this binary's absolute path and this `--home`, with the installing shell's `PATH`. Then it starts the service and waits until the server answers.
+  - **Refusals:**
+    - while another process holds the server port (an `agentlan up` in a terminal): "stop it first";
+    - for a second home: one service per user, and the definition records its home;
+    - when the binary is in a build directory (`target/`).
+  - **Re-running it** replaces the loaded job explicitly (launchd `bootout` then `bootstrap`; systemd `daemon-reload` then `restart`) and checks the new process answers.
+- **`agentlan service uninstall`:** stops it through the OS manager and removes the definition.
+- **`agentlan service restart`:** through the OS manager. This is how a new version takes effect.
+- **`agentlan service status`:**
+  - installed or not, the binary and home it uses;
+  - the manager's state and pid;
+  - the server's bound address and version, and whether this PC's node is up;
+  - the log path;
+  - on Linux, whether linger is on.
+- **Hidden:** `agentlan service run`, the foreground process the OS manager starts.
+
+### 16.2 The service process (`service run`)
+- **Like `agentlan up` without the terminal parts:** it always runs the hub, and runs the node in-process (`with_hub`) unless one is already running (an agent's `connect` may have started one, which `up` already handles). It prints no join code; `agentlan hub invite` makes them.
+- **Address:** it binds the saved listen address in `hub.json`. A one-off `up --listen` override doesn't carry over; `status` shows the bound address.
+- **Clean stop:** on SIGTERM it asks its node to shut down (flushing the log), stops the hub, and exits 0. `up` has no handler today, so SIGTERM kills it on the spot.
+- **Logs:** on macOS, stdout and stderr go to `<home>/service.log` (launchd `StandardOutPath`). On Linux they go to the journal (`journalctl --user -u agentlan`), because `append:` paths can't hold the spaces a home path may have.
+- **Kept from today, deliberately:**
+  - **`with_hub`:** nodes running with the hub are never restarted unattended. Local idleness says nothing about remote agents using the hub.
+  - **Separate commands:** `agentlan node stop` still stops only the node.
+  - **No binary watcher, supervisor child, pid file or control file.** The OS manager owns the process.
+
+### 16.3 macOS and Linux (user level, no admin)
+- **macOS:** `~/Library/LaunchAgents/dev.agentlan.agentlan.plist`.
+  - **Settings:** `RunAtLoad`, and `KeepAlive` with `SuccessfulExit=false`, so a crash restarts it and a clean stop doesn't. `ThrottleInterval` 10.
+  - **Environment:** `EnvironmentVariables` with `PATH`; `ProgramArguments` are the absolute binary, `--home <home>`, `service run`.
+  - **Commands:** `launchctl bootstrap|bootout|kickstart -k gui/$UID/dev.agentlan.agentlan`; `launchctl print` for status.
+- **Linux:** `~/.config/systemd/user/agentlan.service`.
+  - **Settings:** `Restart=on-failure`, `RestartSec=5`, `Environment=PATH=…`, `WantedBy=default.target`; `systemctl --user enable --now`.
+  - **Linger:** without `loginctl enable-linger`, the service stops at logout and starts at the next login. `install` and `status` say so; a headless server PC needs linger.
+  - **No user systemd** (e.g. WSL without systemd): a clear error.
+
+### 16.4 Windows (open)
+- **Not chosen yet.** The candidates are an at-logon Scheduled Task with restart on failure, or the `HKCU\…\Run` key.
+- **Two claims to test** on the real PC, in a non-elevated session (CI runners are elevated):
+  - whether a standard user can register an at-logon task without elevation;
+  - whether restart-on-failure fires when the program exits with an error.
+- **Until then,** `service install` on Windows says it isn't supported yet.
+
+### 16.5 Upgrades
+- **The one-line installers:** on macOS and Linux, if the service is installed, they run `agentlan service restart` after swapping the binary (`install.sh` swaps it atomically) and say so. The user just ran the upgrade, so this isn't unattended.
+- **Without the installer:** after `cargo install` or a manual copy, `service status` shows when the running version is older than the binary, with `agentlan service restart` as the fix.
+
+### 16.6 Tests
+- **Never touch the real launchd or systemd domain:** `cargo test` on a developer Mac must not install a login item. Unit tests check the rendered plist and unit, including escaping, absolute paths and PATH.
+- **e2e (all OSes):** run `service run` in the foreground. Check that:
+  - the hub and node come up;
+  - SIGTERM stops it cleanly, with the log flushed and exit 0;
+  - it leaves an agent-started node alone;
+  - it refuses a taken port.
+- **Real installs, by hand:**
+  - **Mac:** a second PC connects to the hub launchd started. That covers the firewall prompt, which a loopback test doesn't.
+  - **Linux:** a `systemctl --user` CI job if the runner allows it. Otherwise it's reported as not tested on a real machine.
+
+**Dropped after review (Codex and the advisor, 2026-11-29):**
+- **A supervisor and worker with a binary watcher:** it caused ownership races with agent-started nodes, unattended hub restarts, and pid and control files without an ownership protocol.
+- **A node service on every PC:** nodes are already started on demand, so it added little.
