@@ -40,8 +40,10 @@ const VIRTUAL_PREFIXES: &[&str] = &[
     "wintun", "wireguard", "zerotier", "openvpn", "nordlynx", "hamachi", "radmin", "teredo", "isatap",
 ];
 
+/// Matched anywhere in the name. Only product names: a generic word like "virtual" would
+/// also catch a real adapter the user named e.g. "Ethernet - Virtualization Lab".
 const VIRTUAL_CONTAINS: &[&str] = &[
-    "virtual", "vethernet", "hyper-v", "vmware", "virtualbox", "wsl", "docker", "loopback", "tap-windows", "wintun", "wireguard", "npcap",
+    "vethernet", "hyper-v", "vmware", "virtualbox", "wsl", "docker", "loopback", "tap-windows", "wintun", "wireguard", "npcap",
 ];
 
 /// Classify one interface address (pure; unit-tested).
@@ -70,8 +72,10 @@ fn kind_rank(kind: AddrKind) -> u8 {
     }
 }
 
+/// LAN first, then Tailscale, then other; within a kind, the system's adapter order (the
+/// primary adapter is usually first). Each address once, under its most preferred kind.
 fn normalize_addrs(mut v: Vec<LocalAddr>) -> Vec<LocalAddr> {
-    v.sort_by_key(|a| (kind_rank(a.kind), a.ip));
+    v.sort_by_key(|a| kind_rank(a.kind)); // stable
     let mut seen = std::collections::HashSet::new();
     v.retain(|a| seen.insert(a.ip));
     v
@@ -200,6 +204,7 @@ mod tests {
         assert_eq!(classify("Ethernet", ip("192.168.1.31")), AddrKind::Lan);
         assert_eq!(classify("Ethernet 2", ip("192.168.1.32")), AddrKind::Lan);
         assert_eq!(classify("Local Area Connection", ip("192.168.1.33")), AddrKind::Lan);
+        assert_eq!(classify("Ethernet - Virtualization Lab", ip("192.168.1.34")), AddrKind::Lan, "a user's own name for a real adapter");
         assert_eq!(classify("utun5", ip("100.93.12.7")), AddrKind::Tailscale);
         assert_eq!(classify("Tailscale", ip("100.101.2.3")), AddrKind::Tailscale);
         assert_eq!(classify("tailscale0", ip("100.64.0.1")), AddrKind::Tailscale);
@@ -241,7 +246,7 @@ mod tests {
         ];
         let norm = normalize_addrs(raw);
         let summary: Vec<(Ipv4Addr, AddrKind)> = norm.iter().map(|a| (a.ip, a.kind)).collect();
-        assert_eq!(summary, vec![(ip("192.168.1.5"), AddrKind::Lan), (ip("192.168.1.10"), AddrKind::Lan), (ip("100.68.1.2"), AddrKind::Tailscale)]);
+        assert_eq!(summary, vec![(ip("192.168.1.10"), AddrKind::Lan), (ip("192.168.1.5"), AddrKind::Lan), (ip("100.68.1.2"), AddrKind::Tailscale)]);
     }
 
     #[test]
