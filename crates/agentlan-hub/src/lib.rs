@@ -2,8 +2,11 @@
 
 mod state;
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentlan_net::keys::{self, StaticKey};
@@ -14,13 +17,18 @@ use agentlan_store::rusqlite::params;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::{info, warn};
 
 use state::{Cmd, Hub};
 
 pub const DEFAULT_PORT: u16 = 47820;
-const MAX_CONNECTIONS: usize = 256;
+/// Connections still proving who they are (handshake, hello, enrollment), in total and
+/// per source address, so strangers can't use up the slots enrolled PCs reconnect with.
+const MAX_PENDING: usize = 64;
+const MAX_PENDING_PER_IP: usize = 8;
+/// Connections from enrolled PCs.
+const MAX_NODES: usize = 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
 static GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -137,26 +145,84 @@ pub async fn run_with_ready(home: &Path, listen_override: Option<String>, ready:
     });
     info!("hub '{}' listening on {} (key {})", hf.net, listener.local_addr()?, keys::fingerprint(&key.public));
     println!("agentlan hub listening on {}", listener.local_addr()?);
-    let ctx = ConnCtx { private: key.private.clone(), cmd: tx, hub_id: hf.hub_id.clone(), epoch: hf.epoch, heartbeat, lease };
-    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let ctx = ConnCtx {
+        private: key.private.clone(),
+        cmd: tx,
+        hub_id: hf.hub_id.clone(),
+        epoch: hf.epoch,
+        heartbeat,
+        lease,
+        nodes: Arc::new(Semaphore::new(MAX_NODES)),
+    };
+    let gate = Gate::new(MAX_PENDING, MAX_PENDING_PER_IP);
+    let mut warned_full: Option<std::time::Instant> = None;
     loop {
-        let permit = slots.clone().acquire_owned().await?;
         let (stream, peer) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
                 warn!("hub: accept failed: {e}");
-                drop(permit);
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
         };
+        // Never wait for a slot: a full gate closes the new connection right away.
+        let Some(pending) = gate.admit(peer.ip()) else {
+            if warned_full.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                warn!("hub: too many connections still handshaking (from {peer} among others); turning new ones away");
+                warned_full = Some(std::time::Instant::now());
+            }
+            continue;
+        };
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(e) = handle_conn(stream, ctx).await {
+            if let Err(e) = handle_conn(stream, ctx, pending).await {
                 warn!("hub: connection from {peer} ended: {e:#}");
             }
         });
+    }
+}
+
+/// Admission for connections that haven't proven who they are yet.
+#[derive(Clone)]
+struct Gate {
+    slots: Arc<Semaphore>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    per_ip_max: usize,
+}
+
+/// A pending connection's place in the [`Gate`], freed on drop.
+struct Pending {
+    _slot: OwnedSemaphorePermit,
+    ip: IpAddr,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Gate {
+    fn new(total: usize, per_ip_max: usize) -> Self {
+        Gate { slots: Arc::new(Semaphore::new(total)), per_ip: Arc::default(), per_ip_max }
+    }
+
+    fn admit(&self, ip: IpAddr) -> Option<Pending> {
+        let mut per_ip = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if per_ip.get(&ip).is_some_and(|n| *n >= self.per_ip_max) {
+            return None;
+        }
+        // Only addresses holding a slot have an entry, so the map stays as small as the pool.
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        *per_ip.entry(ip).or_insert(0) += 1;
+        Some(Pending { _slot: slot, ip, per_ip: self.per_ip.clone() })
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut per_ip = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                per_ip.remove(&self.ip);
+            }
+        }
     }
 }
 
@@ -168,6 +234,7 @@ struct ConnCtx {
     epoch: u64,
     heartbeat: u64,
     lease: u64,
+    nodes: Arc<Semaphore>,
 }
 
 async fn ask<T>(cmd: &mpsc::UnboundedSender<Cmd>, mk: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Result<T> {
@@ -176,7 +243,7 @@ async fn ask<T>(cmd: &mpsc::UnboundedSender<Cmd>, mk: impl FnOnce(oneshot::Sende
     Ok(rx.await?)
 }
 
-async fn handle_conn(stream: TcpStream, ctx: ConnCtx) -> Result<()> {
+async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending) -> Result<()> {
     let (mut rd, mut wr, remote) = agentlan_net::accept_responder(stream, &ctx.private).await?;
     let first = Duration::from_secs(10);
     let hello: NodeToHub = tokio::time::timeout(first, rd.recv()).await??.context("closed before hello")?;
@@ -214,6 +281,12 @@ async fn handle_conn(stream: TcpStream, ctx: ConnCtx) -> Result<()> {
                 return Ok(());
             }
         },
+    };
+    // An enrolled PC: move from the pending gate to the enrolled pool.
+    drop(pending);
+    let Ok(_slot) = ctx.nodes.clone().try_acquire_owned() else {
+        wr.send(&HubToNode::Error { code: "SERVER_FULL".into(), msg: format!("the server already has {MAX_NODES} connections") }).await?;
+        return Ok(());
     };
     let cgen = GEN.fetch_add(1, Ordering::Relaxed);
     wr.send(&HubToNode::Welcome {
@@ -254,4 +327,31 @@ async fn handle_conn(stream: TcpStream, ctx: ConnCtx) -> Result<()> {
     ctx.cmd.send(Cmd::Disconnected { machine_id: mid, cgen }).ok();
     writer.abort();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gate_caps_handshakes_per_address_and_in_total() {
+        let gate = Gate::new(3, 2);
+        let a: IpAddr = "192.168.1.50".parse().unwrap();
+        let b: IpAddr = "192.168.1.51".parse().unwrap();
+        let c: IpAddr = "192.168.1.52".parse().unwrap();
+        let a1 = gate.admit(a).unwrap();
+        let _a2 = gate.admit(a).unwrap();
+        assert!(gate.admit(a).is_none(), "a third handshake from one address is turned away");
+        let b1 = gate.admit(b).unwrap();
+        assert!(gate.admit(c).is_none(), "the total is capped too");
+        drop(b1);
+        let _c1 = gate.admit(c).expect("a finished handshake frees its slot");
+        drop(a1);
+        let _b2 = gate.admit(b).expect("and its address's count");
+        assert!(gate.admit(a).is_none(), "the total is full again");
+        assert_eq!(gate.per_ip.lock().unwrap().get(&a), Some(&1));
+        let d: IpAddr = "192.168.1.53".parse().unwrap();
+        assert!(gate.admit(d).is_none());
+        assert!(!gate.per_ip.lock().unwrap().contains_key(&d), "a turned-away address leaves no entry");
+    }
 }

@@ -138,6 +138,21 @@ main() {
 
   say ""
   say "✓ Installed $("$BIN" --version) → $BIN"
+  # A background service (`agentlan service install`) runs the old version until it
+  # restarts. This upgrade was asked for, so restart it now (other PCs reconnect).
+  case "$(uname -s)" in
+    Darwin) svc_def="$HOME/Library/LaunchAgents/dev.agentlan.agentlan.plist" ;;
+    *) svc_def="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/agentlan.service" ;;
+  esac
+  if [ -f "$svc_def" ]; then
+    say "Restarting the AgentLAN service on the new version…"
+    if out=$("$BIN" service restart --if-installed 2>&1); then
+      [ -n "$out" ] && say "$out"
+    else
+      say "Couldn't restart it: $out"
+      say "  Run: agentlan service restart"
+    fi
+  fi
   dir=$(dirname "$BIN")
   case ":$PATH:" in
     *":$dir:"*) ;;
@@ -156,6 +171,7 @@ main() {
 
 Next steps:
   On the PC you pick as the server:   agentlan up   (prints a join code)
+  Keep it running in the background:  agentlan service install   (macOS, Linux)
   Add the MCP tool for your agents:   claude mcp add -s user agentlan -- agentlan mcp
                                       codex mcp add agentlan -- agentlan mcp
   Then tell an agent:  "Connect to AgentLAN with code AGENTLAN1-... and register as <role>."

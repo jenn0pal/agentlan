@@ -1786,3 +1786,73 @@ fn idle_agents_are_removed_everywhere() {
     let online = |e: &Env| e.json("n2", &["ls", "--json"])["agents"].as_array().unwrap().iter().any(|a| a["handle"] == "keeper@pc-one" && a["state"] == "online");
     wait_until("keeper online again", T, || online(&e));
 }
+
+/// The background service's process (`service run`, what launchd or systemd start): it
+/// runs the server and this PC's node as `agentlan up` does, a second copy fails instead
+/// of fighting the first, and SIGTERM (the manager stopping it) stops it cleanly with exit
+/// 0, so the manager doesn't restart it. Tests never touch the real login items:
+/// `service install` refuses a build output before writing anything.
+#[test]
+fn service_run_serves_and_stops_cleanly() {
+    let mut e = Env::new();
+    let addr = e.addr();
+    // Set the server PC up once with `up` (creates the server and joins this PC), then stop it.
+    let up = e.spawn("srv", &["up", "--name", "e2e", "--listen", &addr, "--advertise", &addr, "--alias", "pc-srv"]);
+    let srv = e.home("srv");
+    wait_until("up ready", T, || e.cmd_ok(&srv) && e.status("srv")["hub"] == "ready");
+    e.kill(up);
+    wait_until("up stopped", T, || !e.cmd_ok(&srv));
+    let out = e.cmd("srv", &["service", "install"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
+        assert!(!out.status.success() && err.contains("build output"), "install must refuse a build output: {err}");
+    } else {
+        assert!(!out.status.success() && err.contains("macOS and Linux"), "{err}");
+    }
+
+    // The service process: the server and this PC's node.
+    let log = std::fs::File::create(e.root.join("service-run.log")).unwrap();
+    let svc = e.cmd("srv", &["service", "run"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
+    e.kids.push(svc);
+    let svc = e.kids.len() - 1;
+    wait_until("service ready", T, || e.cmd_ok(&srv) && e.status("srv")["hub"] == "ready");
+    // Another PC joins through it, and they can talk.
+    let code = String::from_utf8(e.run("srv", &["hub", "invite", "--addr", &addr]).stdout).unwrap().trim().to_string();
+    e.spawn("pc2", &["connect", &code, "--alias", "pc-two"]);
+    wait_until("pc2 ready", T, || e.cmd_ok(&e.home("pc2")) && e.status("pc2")["hub"] == "ready");
+    e.run("srv", &["agent", "add", "lead", "--role", "lead"]);
+    e.run("pc2", &["agent", "add", "helper", "--role", "helper"]);
+    wait_until("helper visible on the server PC", T, || {
+        e.json("srv", &["ls", "--json"])["agents"].as_array().unwrap().iter().any(|a| a["handle"] == "helper@pc-two")
+    });
+    let r = e.json("srv", &["send", "--as", "lead", "@helper@pc-two", "hello from the service", "--json"]);
+    assert_eq!(r["remote"]["status"], "accepted", "{r}");
+
+    // A second copy fails (the server is taken) instead of fighting the first.
+    let second = e.cmd("srv", &["service", "run"]).output().unwrap();
+    assert!(!second.status.success(), "a second service process must fail");
+    assert!(e.cmd_ok(&srv), "the first keeps running");
+
+    // SIGTERM: a clean stop, exit 0, node down, the log says so.
+    #[cfg(unix)]
+    {
+        let pid = e.kids[svc].id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        let t = Instant::now();
+        let status = loop {
+            if let Some(s) = e.kids[svc].try_wait().unwrap() {
+                break s;
+            }
+            assert!(t.elapsed() < Duration::from_secs(15), "service run didn't stop on SIGTERM");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(status.success(), "a clean stop exits 0 (so the manager doesn't restart it): {status:?}");
+        assert!(!e.cmd_ok(&srv), "its node stopped too");
+        let out = std::fs::read_to_string(e.root.join("service-run.log")).unwrap();
+        assert!(out.contains("service starting") && out.contains("server listening on") && out.contains("starting this PC's node") && out.contains("stopped"), "{out}");
+        let rows = log_rows(&e, "srv", &["--json"]);
+        assert!(rows.iter().any(|r| r["kind"] == "node" && r["body"]["status"] == "stopped"), "the node logged its stop (a clean shutdown)");
+    }
+    #[cfg(not(unix))]
+    e.kill(svc);
+}

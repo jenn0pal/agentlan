@@ -419,6 +419,21 @@ impl NodeState {
         }
     }
 
+    /// A guaranteed place in a connection's outbound queue (None if it's closed, or full,
+    /// in which case the client is dropped as in [`Self::reply`]).
+    fn reserve(&self, conn: u64) -> Option<mpsc::OwnedPermit<IpcOut>> {
+        let c = self.conns.get(&conn)?;
+        match c.tx.clone().try_reserve_owned() {
+            Ok(slot) => Some(slot),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!("node: outbound IPC queue to conn {conn} full; dropping client");
+                c.kill.notify_one();
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
     fn push(&self, conn: u64, event: &str, data: Value) {
         self.reply(conn, IpcOut::Push(IpcPush { event: event.into(), data }));
     }
@@ -1324,6 +1339,32 @@ impl NodeState {
     /// Give a message to one matching waiter: a request waiter for a reply from its real
     /// recipient first, otherwise a plain waiter. Returns true if consumed.
     fn offer_to_waiters(&mut self, agent: &str, env: &Amf) -> Result<bool> {
+        let (w, slot) = loop {
+            let Some(i) = self.pick_waiter(agent, env)? else { return Ok(false) };
+            let w = self.waiters.remove(i);
+            // Hold a place in the caller's queue before marking the message handed over: a
+            // caller that's gone or not reading never gets it, so it must stay unread.
+            match self.reserve(w.conn) {
+                Some(slot) => break (w, slot),
+                // That connection is closed or being dropped: none of its waits can take
+                // mail. Each pass removes a connection, so this ends.
+                None => self.waiters.retain(|o| o.conn != w.conn),
+            }
+        };
+        self.mark(agent, &env.id, DeliveryState::Surfaced)?;
+        let v = match &w.request {
+            Some(r) => {
+                json!({"status": "replied", "sent": self.current_sent(r), "reply": env, "unread": self.unread_count(agent)?})
+            }
+            None => json!({"message": env, "unread": self.unread_count(agent)?}),
+        };
+        slot.send(ok(w.req, v));
+        Ok(true)
+    }
+
+    /// The waiter that should get `env`: the request it replies to, else a plain wait
+    /// (never a plain wait for a reply someone else is waiting on).
+    fn pick_waiter(&self, agent: &str, env: &Amf) -> Result<Option<usize>> {
         let mut pick = None;
         if let Some(rt) = env.in_reply_to.as_deref() {
             if self.allowed_replier(rt, &env.from.agent)? {
@@ -1338,17 +1379,7 @@ impl NodeState {
         if pick.is_none() && !reserved {
             pick = self.waiters.iter().position(|w| w.agent == agent && w.in_reply_to.is_none());
         }
-        let Some(i) = pick else { return Ok(false) };
-        let w = self.waiters.remove(i);
-        self.mark(agent, &env.id, DeliveryState::Surfaced)?;
-        let v = match &w.request {
-            Some(r) => {
-                json!({"status": "replied", "sent": self.current_sent(r), "reply": env, "unread": self.unread_count(agent)?})
-            }
-            None => json!({"message": env, "unread": self.unread_count(agent)?}),
-        };
-        self.reply(w.conn, ok(w.req, v));
-        Ok(true)
+        Ok(pick)
     }
 
     fn notify(&mut self, agent: &str, env: &Amf) -> Result<()> {
@@ -2416,8 +2447,79 @@ fn trim_history(db: &Connection, cutoff: &str, hour_floor: i64) -> Result<usize>
 
 #[cfg(test)]
 mod tests {
-    use super::{SCHEMA, canonical_msg_id, logged_idle_since, trim_history};
-    use agentlan_store::rusqlite::{Connection, params};
+    use super::*;
+
+    fn test_state(tag: &str) -> (NodeState, PathBuf) {
+        let home = std::env::temp_dir().join(format!("agl-state-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(crate::node_dir(&home)).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        let cfg = NodeFile {
+            net: "t".into(),
+            machine_id: "mch_t".into(),
+            alias: "t".into(),
+            hub_key: String::new(),
+            hub_addrs: vec![],
+            static_hub: None,
+            share_hardware: false,
+        };
+        let (link, _) = mpsc::unbounded_channel();
+        let (cmd, _) = mpsc::unbounded_channel();
+        let st = NodeState::new(home.clone(), db, cfg, MachineReported::default(), link, cmd, tokio::runtime::Handle::current()).unwrap();
+        (st, home)
+    }
+
+    fn mail(id: &str) -> Amf {
+        serde_json::from_value(json!({
+            "amf": "1", "id": id, "threadId": id, "from": {"agent": "agt_sender", "origin": "agent"}, "to": {"kind": "agent", "agent": "agt_me"},
+            "intent": "inform", "createdAt": now(), "expiresAt": now() + chrono::Duration::hours(1),
+        }))
+        .unwrap()
+    }
+
+    fn conn(st: &mut NodeState, id: u64, room: usize) -> mpsc::Receiver<IpcOut> {
+        let (tx, rx) = mpsc::channel(room);
+        st.conns.insert(id, Conn { tx, kill: std::sync::Arc::new(tokio::sync::Notify::new()), attached: None, watch: None });
+        rx
+    }
+
+    fn wait_on(st: &mut NodeState, conn: u64, req: u64) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        st.waiters.push(Waiter { conn, req, agent: "agt_me".into(), deadline, in_reply_to: None, request: None });
+    }
+
+    fn inbox_state(st: &NodeState, id: &str) -> String {
+        st.db.query_row("SELECT state FROM inbox WHERE msg_id=?1", params![id], |r| r.get(0)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mail_stays_unread_when_the_waiting_caller_cannot_take_it() {
+        let (mut st, home) = test_state("waiter");
+        let _stuck = conn(&mut st, 1, 1);
+        st.conns[&1].tx.try_send(IpcOut::Push(IpcPush { event: "x".into(), data: Value::Null })).unwrap(); // queue full
+        wait_on(&mut st, 1, 10);
+        let env = mail("msg_one");
+        assert!(st.store_inbox("agt_me", &env, false).unwrap());
+        assert!(!st.offer_to_waiters("agt_me", &env).unwrap(), "nobody could take it");
+        assert_eq!(inbox_state(&st, "msg_one"), "stored", "still unread");
+        assert!(st.waiters.is_empty());
+
+        // With a healthy waiter behind the stuck one, it goes to the healthy one, and the
+        // stuck connection's other waits are dropped with it.
+        for req in 11..2000 {
+            wait_on(&mut st, 1, req);
+        }
+        let mut ok_rx = conn(&mut st, 2, 4);
+        wait_on(&mut st, 2, 20);
+        assert!(st.offer_to_waiters("agt_me", &env).unwrap());
+        assert_eq!(inbox_state(&st, "msg_one"), "surfaced");
+        match ok_rx.try_recv().unwrap() {
+            IpcOut::Response(r) => assert_eq!((r.id, r.result.unwrap()["message"]["id"].as_str()), (20, Some("msg_one"))),
+            other => panic!("{other:?}"),
+        }
+        assert!(st.waiters.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn the_log_dates_only_sessions_that_ended() {
