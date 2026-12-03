@@ -186,20 +186,45 @@ pub fn prompt(job: &WakeJob) -> String {
     )
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+fn env_get(env: &std::collections::BTreeMap<String, String>, key: &str) -> Option<std::ffi::OsString> {
+    let found = if cfg!(windows) {
+        env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
+    } else {
+        env.get(key)
+    };
+    if let Some(v) = found
+        && !v.is_empty()
+    {
+        return Some(std::ffi::OsString::from(v));
+    }
+    std::env::var_os(key).filter(|v| !v.is_empty())
+}
+
+fn home_dir(env: &std::collections::BTreeMap<String, String>) -> Option<PathBuf> {
+    env_get(env, if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
 /// MCP server names in every Codex config layer that applies to `cwd` (user, system,
 /// and project `.codex/config.toml` files from `cwd` up), including profile tables. A
 /// messages-only wake turns them all off.
 pub fn codex_user_mcp_servers(cwd: &Path) -> Vec<String> {
+    codex_user_mcp_servers_with_env(cwd, &Default::default())
+}
+
+/// Like [`codex_user_mcp_servers`], honoring `CODEX_HOME` (and profile home) overrides
+/// configured in a worker's `env`.
+pub fn codex_user_mcp_servers_with_env(cwd: &Path, env: &std::collections::BTreeMap<String, String>) -> Vec<String> {
     let mut files = vec![];
-    match std::env::var_os("CODEX_HOME") {
+    match env_get(env, "CODEX_HOME") {
         Some(h) => files.push(PathBuf::from(h).join("config.toml")),
-        None => files.extend(home_dir().map(|h| h.join(".codex").join("config.toml"))),
+        None => files.extend(home_dir(env).map(|h| h.join(".codex").join("config.toml"))),
     }
+    #[cfg(unix)]
     files.push(PathBuf::from("/etc/codex/config.toml"));
+    #[cfg(windows)]
+    if let Some(pd) = env_get(env, "ProgramData") {
+        files.push(PathBuf::from(pd).join("codex").join("config.toml"));
+    }
     let mut d = Some(cwd);
     while let Some(dir) = d {
         files.push(dir.join(".codex").join("config.toml"));
@@ -233,7 +258,7 @@ pub fn codex_user_mcp_servers(cwd: &Path) -> Vec<String> {
 }
 
 /// Codex lockdown, merged into its session config through `CODEX_CONFIG`.
-fn codex_config(access: Access, cwd: &Path) -> Value {
+fn codex_config(access: Access, cwd: &Path, env: &std::collections::BTreeMap<String, String>) -> Value {
     let mut features = json!({
         "apps": false, "browser_use": false, "browser_use_external": false, "computer_use": false,
         "image_generation": false, "plugins": false, "remote_plugin": false, "in_app_browser": false, "goals": false,
@@ -252,7 +277,7 @@ fn codex_config(access: Access, cwd: &Path) -> Value {
         cfg["approval_policy"] = json!("never");
     }
     cfg["features"] = features;
-    let servers: serde_json::Map<String, Value> = codex_user_mcp_servers(cwd).into_iter().map(|n| (n, json!({"enabled": false}))).collect();
+    let servers: serde_json::Map<String, Value> = codex_user_mcp_servers_with_env(cwd, env).into_iter().map(|n| (n, json!({"enabled": false}))).collect();
     cfg["mcp_servers"] = Value::Object(servers);
     cfg
 }
@@ -480,7 +505,7 @@ fn spawn(job: &WakeJob, deadline: Instant) -> Result<Acp> {
     cmd.stderr(log);
     if cfg.preset == Preset::Codex {
         cmd.env("INITIAL_AGENT_MODE", if cfg.access == Access::Messages { "read-only" } else { "workspace-write" });
-        cmd.env("CODEX_CONFIG", codex_config(cfg.access, &cfg.cwd).to_string());
+        cmd.env("CODEX_CONFIG", codex_config(cfg.access, &cfg.cwd, &cfg.env).to_string());
         cmd.env("NO_BROWSER", "1");
     }
     #[cfg(unix)]
@@ -691,12 +716,31 @@ mod tests {
         for n in ["repo_tool", "inline", "prof"] {
             assert!(names.contains(&n.to_string()), "{n} missing from {names:?}");
         }
-        let c = codex_config(Access::Messages, &sub);
+        let c = codex_config(Access::Messages, &sub, &Default::default());
         assert_eq!(c["features"]["shell_tool"], false);
         assert_eq!(c["mcp_servers"]["repo_tool"]["enabled"], false);
         assert_eq!(c["sandbox_mode"], "read-only");
-        let w = codex_config(Access::Work, &sub);
+        let w = codex_config(Access::Work, &sub, &Default::default());
         assert!(w["features"].get("shell_tool").is_none() && w.get("sandbox_mode").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_servers_respect_custom_codex_home_in_wake_env() {
+        let root = std::env::temp_dir().join(format!("agl-codex-home-{}", std::process::id()));
+        let custom_home = root.join("custom_codex_home");
+        let work = root.join("work");
+        std::fs::create_dir_all(&custom_home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(custom_home.join("config.toml"), "[mcp_servers.custom_tool]\ncommand = \"x\"\n").unwrap();
+
+        let key = if cfg!(windows) { "codex_home" } else { "CODEX_HOME" };
+        let env = std::collections::BTreeMap::from([(key.to_string(), custom_home.to_string_lossy().to_string())]);
+        let names = codex_user_mcp_servers_with_env(&work, &env);
+        assert!(names.contains(&"custom_tool".to_string()), "custom_tool missing from {names:?}");
+
+        let cfg = codex_config(Access::Messages, &work, &env);
+        assert_eq!(cfg["mcp_servers"]["custom_tool"]["enabled"], false);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -20,6 +20,8 @@ use tracing::{info, warn};
 use state::{Cmd, Hub};
 
 pub const DEFAULT_PORT: u16 = 47820;
+const MAX_CONNECTIONS: usize = 256;
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
 static GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -136,10 +138,21 @@ pub async fn run_with_ready(home: &Path, listen_override: Option<String>, ready:
     info!("hub '{}' listening on {} (key {})", hf.net, listener.local_addr()?, keys::fingerprint(&key.public));
     println!("agentlan hub listening on {}", listener.local_addr()?);
     let ctx = ConnCtx { private: key.private.clone(), cmd: tx, hub_id: hf.hub_id.clone(), epoch: hf.epoch, heartbeat, lease };
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let permit = slots.clone().acquire_owned().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("hub: accept failed: {e}");
+                drop(permit);
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
         let ctx = ctx.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle_conn(stream, ctx).await {
                 warn!("hub: connection from {peer} ended: {e:#}");
             }
