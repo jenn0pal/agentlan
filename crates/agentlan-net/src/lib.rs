@@ -133,8 +133,9 @@ impl FrameWriter {
         plain.extend_from_slice(frame);
         let mut out = Vec::with_capacity(plain.len() + (plain.len() / PLAIN_CHUNK + 1) * (TAG + 2));
         for chunk in plain.chunks(PLAIN_CHUNK) {
+            let next = self.nonce.checked_add(1).ok_or_else(|| anyhow!("noise nonce exhausted"))?;
             let n = self.ts.write_message(self.nonce, chunk, &mut self.cipher)?;
-            self.nonce += 1;
+            self.nonce = next;
             out.extend_from_slice(&(n as u16).to_be_bytes());
             out.extend_from_slice(&self.cipher[..n]);
         }
@@ -176,8 +177,9 @@ impl FrameReader {
         }
         self.rd.read_exact(&mut self.cipher[..n]).await?;
         let mut tmp = vec![0u8; n];
+        let next = self.nonce.checked_add(1).ok_or_else(|| anyhow!("noise nonce exhausted"))?;
         let m = self.ts.read_message(self.nonce, &self.cipher[..n], &mut tmp).map_err(|e| anyhow!("decrypt failed: {e}"))?;
-        self.nonce += 1;
+        self.nonce = next;
         self.plain.extend_from_slice(&tmp[..m]);
         Ok(true)
     }
@@ -258,5 +260,33 @@ mod tests {
         let err = connect_initiator(s, &node.private, Some(&other.public)).await.err().unwrap();
         assert!(err.to_string().contains("HUB_KEY_MISMATCH"));
         assert!(srv.await.unwrap(), "responder must not complete the handshake");
+    }
+
+    #[tokio::test]
+    async fn nonce_exhaustion_is_rejected() {
+        let hub = keys::StaticKey::generate();
+        let node = keys::StaticKey::generate();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hub_priv = hub.private.clone();
+        let srv = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            accept_responder(s, &hub_priv).await.unwrap()
+        });
+        let s = TcpStream::connect(addr).await.unwrap();
+        let (mut r_init, mut w_init, _) = connect_initiator(s, &node.private, Some(&hub.public)).await.unwrap();
+        let (r_resp, mut w_resp, _) = srv.await.unwrap();
+
+        // Send one valid frame from responder -> initiator while reader nonce is valid,
+        // then simulate nonce == u64::MAX on both sides.
+        w_resp.send_bytes(b"ping").await.unwrap();
+        w_init.nonce = u64::MAX;
+        let w_err = w_init.send_bytes(b"hello").await.unwrap_err();
+        assert!(w_err.to_string().contains("noise nonce exhausted"), "{w_err}");
+
+        r_init.nonce = u64::MAX;
+        let r_err = r_init.recv_bytes().await.unwrap_err();
+        assert!(r_err.to_string().contains("noise nonce exhausted"), "{r_err}");
+        let _ = (r_resp, w_resp);
     }
 }
