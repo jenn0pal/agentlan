@@ -91,7 +91,7 @@ mod win_acl {
         rid < SECURITY_MANDATORY_MEDIUM_RID
     }
 
-    fn sid_to_string(sid: PSID) -> io::Result<String> {
+    pub(super) fn sid_to_string(sid: PSID) -> io::Result<String> {
         let mut sid_ptr: *mut u16 = ptr::null_mut();
         if unsafe { ConvertSidToStringSidW(sid, &mut sid_ptr) } == 0 {
             return Err(io::Error::last_os_error());
@@ -276,11 +276,13 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_pipe_dacl_restricts_to_current_user() {
-        use interprocess::os::windows::security_descriptor::AsSecurityDescriptor;
+        use interprocess::os::windows::security_descriptor::{AsSecurityDescriptor, AsSecurityDescriptorExt};
         use widestring::U16CStr;
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1};
-        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation,
+        };
 
         let desktop = win_acl::TokenIdentity { user_sid: "S-1-5-21-1-2-3-1001".into(), app_container_sid: None, low_il: false };
         assert_eq!(win_acl::sddl_for(&desktop), "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)");
@@ -303,12 +305,34 @@ mod tests {
         assert_ne!(ok, 0, "ConvertSecurityDescriptorToStringSecurityDescriptorW failed: {}", std::io::Error::last_os_error());
         let sddl = unsafe { U16CStr::from_ptr_str(sddl_ptr) }.to_string_lossy();
         unsafe { LocalFree(sddl_ptr.cast()) };
-        let expected = match &id.app_container_sid {
-            Some(ac) => format!("D:P(A;;GA;;;{})(A;;GA;;;{ac})", id.user_sid),
-            None => format!("D:P(A;;GA;;;{})", id.user_sid),
+        assert!(sddl.starts_with("D:P("), "expected protected DACL, got {sddl}");
+        assert!(!sddl.contains("WD") && !sddl.contains("AN"), "unexpected public ACE in {sddl}");
+
+        // Inspect binary DACL ACEs directly so well-known RID aliases (e.g. `-500` -> `LA` on
+        // Windows CI runners) still compare cleanly against the exact trustee SID(s).
+        let (dacl, defaulted) = sd.dacl().unwrap().expect("DACL present");
+        assert!(!dacl.is_null() && !defaulted);
+        let mut info = ACL_SIZE_INFORMATION::default();
+        let info_ok = unsafe {
+            GetAclInformation(dacl, (&raw mut info).cast(), std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation)
         };
-        assert_eq!(sddl, expected);
-        assert!(!sddl.contains("WD") && !sddl.contains("AN"));
+        assert_ne!(info_ok, 0, "GetAclInformation failed: {}", std::io::Error::last_os_error());
+        let mut trustees = Vec::with_capacity(info.AceCount as usize);
+        for i in 0..info.AceCount {
+            let mut ace_ptr = std::ptr::null_mut();
+            let ace_ok = unsafe { GetAce(dacl, i, &mut ace_ptr) };
+            assert_ne!(ace_ok, 0, "GetAce({i}) failed: {}", std::io::Error::last_os_error());
+            let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+            assert_eq!(ace.Header.AceType, 0, "expected ACCESS_ALLOWED_ACE_TYPE");
+            assert_eq!(ace.Mask, 0x1000_0000, "expected GENERIC_ALL");
+            let sid = win_acl::sid_to_string((&raw const ace.SidStart).cast_mut().cast()).unwrap();
+            trustees.push(sid);
+        }
+        let mut expected = vec![id.user_sid.clone()];
+        if let Some(ac) = &id.app_container_sid {
+            expected.push(ac.clone());
+        }
+        assert_eq!(trustees, expected);
 
         let home = std::env::temp_dir().join(format!("agl-ipc-acl-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
