@@ -3,9 +3,9 @@
 mod state;
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use state::{Cmd, Hub};
 
@@ -175,10 +175,28 @@ pub async fn run_with_ready(home: &Path, listen_override: Option<String>, ready:
         };
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(stream, ctx, pending).await {
-                warn!("hub: connection from {peer} ended: {e:#}");
+            let known = Arc::new(AtomicBool::new(false));
+            if let Err(e) = handle_conn(stream, ctx, pending, known.clone()).await {
+                if known.load(Ordering::Relaxed) {
+                    warn!("hub: connection from {peer} ended: {e:#}");
+                } else {
+                    log_unknown_peer(peer, &e);
+                }
             }
         });
+    }
+}
+
+/// A connection that failed before the PC proved who it is. Anyone on the network can cause
+/// these, so at most one warning a minute reaches the log; the rest are debug lines.
+fn log_unknown_peer(peer: SocketAddr, e: &anyhow::Error) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 60 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        warn!("hub: connection from {peer} failed before it identified itself: {e:#} (more in the next minute are logged at debug level)");
+    } else {
+        debug!("hub: connection from {peer} failed before it identified itself: {e:#}");
     }
 }
 
@@ -243,7 +261,8 @@ async fn ask<T>(cmd: &mpsc::UnboundedSender<Cmd>, mk: impl FnOnce(oneshot::Sende
     Ok(rx.await?)
 }
 
-async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending) -> Result<()> {
+/// `enrolled` is set once the peer is an enrolled PC, so later failures are logged in full.
+async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending, enrolled: Arc<AtomicBool>) -> Result<()> {
     let (mut rd, mut wr, remote) = agentlan_net::accept_responder(stream, &ctx.private).await?;
     let first = Duration::from_secs(10);
     let hello: NodeToHub = tokio::time::timeout(first, rd.recv()).await??.context("closed before hello")?;
@@ -284,6 +303,7 @@ async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending) -> Resul
     };
     // An enrolled PC: move from the pending gate to the enrolled pool.
     drop(pending);
+    enrolled.store(true, Ordering::Relaxed);
     let Ok(_slot) = ctx.nodes.clone().try_acquire_owned() else {
         wr.send(&HubToNode::Error { code: "SERVER_FULL".into(), msg: format!("the server already has {MAX_NODES} connections") }).await?;
         return Ok(());

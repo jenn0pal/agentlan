@@ -660,8 +660,21 @@ impl NodeState {
             Some(env) => self.activity("remote", Some(&env.from.agent), Some(&env), json!({"result": remote})),
             None => self.activity("remote", None, None, json!({"result": remote, "msgId": msg_id})),
         }
+        if let RemoteResult::Rejected { code, msg } = &remote {
+            self.fail_request(msg_id, &format!("the server refused it ({code}): {msg}"));
+        }
         self.finish_pending(msg_id, remote);
         Ok(())
+    }
+
+    /// A request nobody can receive: answer its caller now instead of at its timeout.
+    fn fail_request(&mut self, msg_id: &str, why: &str) {
+        let (gone, keep): (Vec<Waiter>, Vec<Waiter>) =
+            std::mem::take(&mut self.waiters).into_iter().partition(|w| w.request.is_some() && w.in_reply_to.as_deref() == Some(msg_id));
+        self.waiters = keep;
+        for w in gone {
+            self.reply(w.conn, fail(w.req, "NOT_DELIVERED", why));
+        }
     }
 
     // ------------------------------------------------------------------ hub link
@@ -789,13 +802,7 @@ impl NodeState {
             HubToNode::Accepted { msg_id, remote, recipients } => {
                 self.record_remote_recipients(&msg_id, &recipients)?;
                 if remote == 0 {
-                    // A request nobody can receive should not wait for its timeout.
-                    let (gone, keep): (Vec<Waiter>, Vec<Waiter>) =
-                        std::mem::take(&mut self.waiters).into_iter().partition(|w| w.request.is_some() && w.in_reply_to.as_deref() == Some(msg_id.as_str()));
-                    self.waiters = keep;
-                    for w in gone {
-                        self.reply(w.conn, fail(w.req, "NOT_DELIVERED", "no agent matched the request (role/project targets need an online agent)"));
-                    }
+                    self.fail_request(&msg_id, "no agent matched the request (role/project targets need an online agent)");
                 }
                 self.settle_submit(&msg_id, RemoteResult::Accepted { count: remote })?
             }
@@ -1558,7 +1565,7 @@ impl NodeState {
                 let rows: Vec<(String, String)> = {
                     let (sql, arg): (&str, String) = match &message_id {
                         Some(m) => ("SELECT i.msg_id, m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.msg_id=?2 LIMIT ?3", m.clone()),
-                        None => ("SELECT i.msg_id, m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.state!='acked' AND ?2=?2 ORDER BY i.rowid LIMIT ?3", String::new()),
+                        None => ("SELECT i.msg_id, m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.state!='acked' AND ?2=?2 ORDER BY (i.state!='stored'), i.rowid LIMIT ?3", String::new()),
                     };
                     let mut st = self.db.prepare(sql)?;
                     st.query_map(params![p.agent_id, arg, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
@@ -2375,6 +2382,10 @@ impl NodeState {
             }
             Err((id, dup)) => (id, serde_json::from_value(dup)?, None),
         };
+        // A retry of a request the server already refused.
+        if let RemoteResult::Rejected { code, msg } = &result.remote {
+            return Err(IpcErr("NOT_DELIVERED", format!("the server refused it ({code}): {msg}")));
+        }
         // Register the reply-waiter before anything else can run.
         self.waiters.push(Waiter {
             conn,
@@ -2518,6 +2529,45 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(st.waiters.is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn inbox_shows_new_mail_before_mail_already_read() {
+        let (mut st, home) = test_state("inbox-order");
+        let me = crate::add_agent(&home, "me", "dev", None, "generic", AgentMode::Interactive).unwrap().agent_id;
+        let inbox = |st: &mut NodeState, limit| {
+            let op = IpcOp::Inbox { agent: Some("me".into()), limit: Some(limit), message_id: None };
+            st.ipc(0, IpcRequest { id: 1, op }).ok().flatten().unwrap()
+        };
+        for i in 0..3 {
+            assert!(st.store_inbox(&me, &mail(&format!("msg_old{i}")), false).unwrap());
+        }
+        inbox(&mut st, 3); // read, never acked
+        for id in ["msg_new0", "msg_new1"] {
+            assert!(st.store_inbox(&me, &mail(id), false).unwrap());
+        }
+        let got = inbox(&mut st, 2);
+        let ids: Vec<&str> = got["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["msg_new0", "msg_new1"], "unread mail comes first");
+        assert_eq!(got["unread"], 0, "the footer agrees with what was shown");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_request_the_server_refuses_fails_at_once() {
+        let (mut st, home) = test_state("refused");
+        let mut rx = conn(&mut st, 1, 4);
+        let result = SendResult { id: "msg_req".into(), thread_id: "msg_req".into(), local: 0, remote: RemoteResult::Queued, duplicate: false, client_id: None };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        st.waiters.push(Waiter { conn: 1, req: 7, agent: "agt_me".into(), deadline, in_reply_to: Some("msg_req".into()), request: Some(result) });
+        let refused = RemoteResult::Rejected { code: "UNKNOWN_RECIPIENT".into(), msg: "no agent @typo@pc".into() };
+        st.settle_submit("msg_req", refused).unwrap();
+        assert!(st.waiters.is_empty());
+        match rx.try_recv().unwrap() {
+            IpcOut::Response(r) => assert_eq!((r.id, r.error.unwrap().code.as_str()), (7, "NOT_DELIVERED")),
+            other => panic!("{other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 

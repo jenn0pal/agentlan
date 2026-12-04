@@ -187,7 +187,7 @@ impl Hub {
             }
             Cmd::Enroll { pubkey, token, alias, reply } => {
                 let r = self.in_txn(|h| h.enroll(&pubkey, &token, &alias));
-                let _ = reply.send(r.map_err(|e| e.to_string()));
+                let _ = reply.send(r.unwrap_or_else(|e| Err(e.to_string())));
             }
             Cmd::Tick => {
                 let now_i = Instant::now();
@@ -336,7 +336,9 @@ impl Hub {
 
     // ------------------------------------------------------------------ enrolment
 
-    fn enroll(&mut self, pubkey: &str, token: &str, alias: &str) -> Result<(String, String)> {
+    /// `Ok(Err(reason))`: the join code was refused, nothing written. Anyone on the network
+    /// can send one, so it's not logged as a server fault.
+    fn enroll(&mut self, pubkey: &str, token: &str, alias: &str) -> Result<Result<(String, String), String>> {
         let pk = agentlan_net::keys::from_b32(pubkey)?;
         let mid = agentlan_net::keys::machine_id(&pk);
         let h = token_hash(token);
@@ -344,11 +346,11 @@ impl Hub {
             .db
             .query_row("SELECT expires, used_by FROM invites WHERE token_hash=?1", params![h], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some((expires, used_by)) = inv else { anyhow::bail!("unknown join token") };
+        let Some((expires, used_by)) = inv else { return Ok(Err("unknown join token".into())) };
         match &used_by {
-            Some(u) if u != &mid => anyhow::bail!("join token already used"),
+            Some(u) if u != &mid => return Ok(Err("join token already used".into())),
             Some(_) => {}
-            None if ts(&expires).is_none_or(|e| e < now()) => anyhow::bail!("join token expired"),
+            None if ts(&expires).is_none_or(|e| e < now()) => return Ok(Err("join token expired".into())),
             None => {}
         }
         let existing: Option<String> = self.db.query_row("SELECT alias FROM machines WHERE machine_id=?1", params![mid], |r| r.get(0)).optional()?;
@@ -372,7 +374,7 @@ impl Hub {
         };
         self.db.execute("UPDATE invites SET used_by=?1 WHERE token_hash=?2", params![mid, h])?;
         info!("hub: enrolled {mid} as '{alias}'");
-        Ok((mid, alias))
+        Ok(Ok((mid, alias)))
     }
 
     // ------------------------------------------------------------------ records
@@ -775,6 +777,10 @@ impl Hub {
         env.from.role = Some(sender.profile.role.clone());
         env.from.origin = Origin::Agent;
         env.validate().map_err(|e| SubmitErr::Reject("INVALID", e.to_string()))?;
+        // The pump never forwards expired mail, so accepting it would report a send that can't happen.
+        if env.expires_at <= now() {
+            return Err(SubmitErr::Reject("EXPIRED", format!("message {} expired at {} before it reached the server", env.id, env.expires_at)));
+        }
 
         let all = self.agent_records("WHERE a.retired=0", None)?;
         let remote = |a: &&AgentRecord| a.machine_id != mid && a.profile.agent_id != agent_id;
@@ -908,6 +914,41 @@ mod tests {
         h.resync("m1", vec![fresh, prof("a_live", AgentMode::Interactive)], attached, vec![]).unwrap();
         assert_eq!(col(&h, "SELECT agent_id || '/' || name || '/' || state FROM agents WHERE machine_id='m1' ORDER BY agent_id"), ["a_live/a_live/offline", "a_new/a_keep/online"]);
         assert!(!h.outq.iter().any(|(_, f)| matches!(f, HubToNode::ResyncAck { outcomes } if outcomes.iter().any(|o| o.outcome == "rejected"))));
+    }
+
+    #[test]
+    fn expired_mail_is_rejected_not_accepted() {
+        let mut h = hub();
+        let t = now().to_rfc3339();
+        machine(&h, "m1", &t);
+        machine(&h, "m2", &t);
+        h.upsert_profile("m1", &prof("a1", AgentMode::Interactive)).unwrap();
+        h.upsert_profile("m2", &prof("b1", AgentMode::Interactive)).unwrap();
+        let mail = |id: &str, expires: Ts| -> Amf {
+            serde_json::from_value(serde_json::json!({
+                "amf": "1.0", "id": id, "threadId": id, "from": {"agent": "a1", "origin": "agent"}, "to": {"kind": "agent", "agent": "b1"},
+                "intent": "chat", "subject": "hi", "createdAt": expires - chrono::Duration::hours(24), "expiresAt": expires,
+            }))
+            .unwrap()
+        };
+        // Queued while the server was away, so it arrives after its expiry.
+        match h.submit("m1", "a1", mail("msg_late", now() - chrono::Duration::hours(6)), &[], &[]) {
+            Err(SubmitErr::Reject(code, _)) => assert_eq!(code, "EXPIRED"),
+            Err(SubmitErr::Db(e)) => panic!("{e}"),
+            Ok(r) => panic!("accepted an expired message: {r:?}"),
+        }
+        assert!(col(&h, "SELECT msg_id FROM messages").is_empty());
+        let ok = h.submit("m1", "a1", mail("msg_fresh", now() + chrono::Duration::hours(1)), &[], &[]).ok().unwrap();
+        assert_eq!(ok, (1, vec!["b1".to_string()]));
+    }
+
+    #[test]
+    fn a_refused_join_code_is_an_answer_not_a_server_fault() {
+        let mut h = hub();
+        let key = agentlan_net::keys::b32(&[7u8; 32]);
+        let r = h.in_txn(|h| h.enroll(&key, "not-a-real-token", "pc")).unwrap();
+        assert_eq!(r, Err("unknown join token".to_string()));
+        assert!(col(&h, "SELECT machine_id FROM machines").is_empty());
     }
 
     #[test]
