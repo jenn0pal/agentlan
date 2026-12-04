@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use agentlan_proto::amf::{Amf, Origin, Pick, Target};
-use agentlan_proto::records::{AgentProfile, AgentRecord, MachineRecord, MachineReported, PresenceState, Readiness};
+use agentlan_proto::records::{AgentMode, AgentProfile, AgentRecord, EndReason, MachineRecord, MachineReported, PresenceState, Readiness};
 use agentlan_proto::wire::{DeliveryState, EventKind, HubToNode, NodeToHub, RegistryEvent, SessionOutcome};
-use agentlan_proto::{Ts, now};
+use agentlan_proto::{HISTORY_DAYS, Ts, now};
 use agentlan_store::rusqlite::{Connection, OptionalExtension, params};
 use agentlan_store::{meta_set, meta_u64};
 use anyhow::Result;
@@ -124,6 +124,8 @@ pub struct Hub {
     outq: Vec<(String, HubToNode)>,
     /// Machines whose delivery pump should run after commit.
     pump_after: HashSet<String>,
+    /// Next housekeeping run (agent expiry for silent PCs, trimming old history).
+    housekeeping_at: Instant,
 }
 
 impl Hub {
@@ -145,6 +147,7 @@ impl Hub {
             last_frame: HashMap::new(),
             outq: Vec::new(),
             pump_after: HashSet::new(),
+            housekeeping_at: Instant::now() + agentlan_proto::housekeeping_every().min(Duration::from_secs(60)),
         })
     }
 
@@ -188,6 +191,10 @@ impl Hub {
             }
             Cmd::Tick => {
                 let now_i = Instant::now();
+                if now_i >= self.housekeeping_at {
+                    self.housekeeping_at = now_i + agentlan_proto::housekeeping_every();
+                    let _ = self.in_txn(|h| h.housekeeping(now()));
+                }
                 let expired: Vec<String> = self.deadlines.iter().filter(|(_, d)| **d <= now_i).map(|(k, _)| k.clone()).collect();
                 if !expired.is_empty() && self.in_txn(|h| h.expire_leases(&expired)).is_ok() {
                     // Only forget the deadlines once the expiry is durable.
@@ -445,6 +452,50 @@ impl Hub {
         self.emit(kind, rec, None)
     }
 
+    /// Forget an agent for good (inside the current transaction): tell every node, then
+    /// delete its record. Its deliveries stay and age out with their messages.
+    fn remove_agent(&mut self, mut rec: AgentRecord) -> Result<()> {
+        let id = rec.profile.agent_id.clone();
+        info!("hub: forgetting agent {} ({id})", rec.handle);
+        rec.state = PresenceState::Retired;
+        rec.readiness = Readiness::Detached;
+        rec.session_id = None;
+        rec.end_reason = Some(EndReason::Retired);
+        self.emit(EventKind::Retired, Some(rec), None)?;
+        self.db.execute("DELETE FROM agents WHERE agent_id=?1", params![id])?;
+        self.db.execute("DELETE FROM pair_seq WHERE sender=?1 OR recipient=?1", params![id])?;
+        Ok(())
+    }
+
+    /// Hourly (inside one transaction): forget the agents of PCs not heard from within the
+    /// agent expiry (their own nodes remove idle agents; these can't), then drop history
+    /// past the history window. Messages stay until then even when expired, because the
+    /// server's `agentlan log` reads them.
+    fn housekeeping(&mut self, at: Ts) -> Result<()> {
+        if let Some(idle) = agentlan_proto::agent_expiry() {
+            let cutoff = (at - idle).to_rfc3339();
+            let silent = self.agent_records("WHERE a.state != 'online' AND COALESCE(m.last_seen, m.enrolled_at) < ?1", Some(&cutoff))?;
+            for a in silent {
+                // Workers, scripts and profiles made with `agent add` are the user's: they stay.
+                if !self.conns.contains_key(&a.machine_id) && a.profile.mode == AgentMode::Interactive && !a.profile.pinned {
+                    self.remove_agent(a)?;
+                }
+            }
+        }
+        let keep = (at - chrono::Duration::days(HISTORY_DAYS)).to_rfc3339();
+        let at = at.to_rfc3339();
+        // The newest message always stays (the log's cursor pages by rowid), and so does one
+        // whose delivery changed within the window (e.g. an old message read today).
+        let old = "SELECT msg_id FROM messages m WHERE created_at < ?1 AND expires_at < ?2 AND rowid < (SELECT MAX(rowid) FROM messages)
+                   AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id = m.msg_id AND d.updated >= ?1)";
+        self.db.execute(&format!("DELETE FROM deliveries WHERE msg_id IN ({old})"), params![keep, at])?;
+        self.db.execute(&format!("DELETE FROM messages WHERE msg_id IN ({old})"), params![keep, at])?;
+        self.db.execute("DELETE FROM events WHERE ts < ?1 AND seq < (SELECT MAX(seq) FROM events)", params![keep])?;
+        self.db.execute("DELETE FROM journal WHERE json_extract(body, '$.createdAt') < ?1", params![keep])?;
+        self.db.execute("DELETE FROM invites WHERE used_by IS NULL AND expires < ?1", params![at])?;
+        Ok(())
+    }
+
     fn expire_leases(&mut self, expired: &[String]) -> Result<()> {
         for mid in expired {
             let mid = mid.clone();
@@ -562,19 +613,6 @@ impl Hub {
         lifecycle: Vec<agentlan_proto::wire::SessionLifecycle>,
     ) -> Result<()> {
         let mut outcomes = Vec::new();
-        for prof in &profiles {
-            match self.upsert_profile(mid, prof) {
-                Ok(true) => self.emit_agent(EventKind::Updated, &prof.agent_id)?,
-                Ok(_) => {}
-                Err(e) => outcomes.push(SessionOutcome {
-                    agent_id: prof.agent_id.clone(),
-                    session_id: String::new(),
-                    outcome: "rejected".into(),
-                    fence: None,
-                    reason: Some(e.to_string()),
-                }),
-            }
-        }
         for l in &lifecycle {
             debug!("hub: offline session {} for {} ({:?})", l.session_id, l.agent_id, l.reason);
         }
@@ -587,6 +625,28 @@ impl Hub {
                     params![a.profile.agent_id],
                 )?;
                 self.emit_agent(EventKind::Left, &a.profile.agent_id)?;
+            }
+        }
+        // Agents this PC no longer has (removed or expired there): forget them. The node
+        // sends every profile it has, so anything missing is gone for good.
+        let have: HashSet<&str> = profiles.iter().map(|p| p.agent_id.as_str()).chain(attached.iter().map(|a| a.agent_id.as_str())).collect();
+        for a in self.agent_records("WHERE a.machine_id=?1 AND a.state != 'online'", Some(mid))? {
+            if !have.contains(a.profile.agent_id.as_str()) {
+                self.remove_agent(a)?;
+            }
+        }
+        // Profiles after removals: a new agent may reuse a removed one's name.
+        for prof in &profiles {
+            match self.upsert_profile(mid, prof) {
+                Ok(true) => self.emit_agent(EventKind::Updated, &prof.agent_id)?,
+                Ok(_) => {}
+                Err(e) => outcomes.push(SessionOutcome {
+                    agent_id: prof.agent_id.clone(),
+                    session_id: String::new(),
+                    outcome: "rejected".into(),
+                    fence: None,
+                    reason: Some(e.to_string()),
+                }),
             }
         }
         for sess in &attached {
@@ -796,5 +856,108 @@ impl Hub {
             self.pump_after.insert(r.machine_id.clone());
         }
         Ok((recips.len() as u32, recips.iter().map(|r| r.profile.agent_id.clone()).collect()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentlan_proto::wire::AttachedSession;
+
+    fn hub() -> Hub {
+        Hub::new(Connection::open_in_memory().unwrap(), Duration::from_secs(10)).unwrap()
+    }
+
+    fn machine(h: &Hub, mid: &str, last_seen: &str) {
+        h.db.execute("INSERT INTO machines(machine_id, pubkey, alias, enrolled_at, last_seen) VALUES(?1,?1,?1,?2,?2)", params![mid, last_seen]).unwrap();
+    }
+
+    fn prof(id: &str, mode: AgentMode) -> AgentProfile {
+        AgentProfile { agent_id: id.into(), name: id.into(), role: "r".into(), project: None, runner: "t".into(), mode, capabilities: vec![], description: None, pinned: false }
+    }
+
+    fn col(h: &Hub, sql: &str) -> Vec<String> {
+        let mut st = h.db.prepare(sql).unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|x| x.unwrap()).collect()
+    }
+
+    fn retired(h: &Hub) -> Vec<String> {
+        col(h, "SELECT json_extract(body, '$.agent.agentId') FROM events WHERE json_extract(body, '$.kind') = 'retired' ORDER BY seq")
+    }
+
+    #[test]
+    fn resync_forgets_agents_the_pc_no_longer_has() {
+        let mut h = hub();
+        let t = now().to_rfc3339();
+        machine(&h, "m1", &t);
+        machine(&h, "m2", &t);
+        for id in ["a_keep", "a_gone", "a_live"] {
+            h.upsert_profile("m1", &prof(id, AgentMode::Interactive)).unwrap();
+        }
+        h.upsert_profile("m2", &prof("b_other", AgentMode::Interactive)).unwrap();
+        let attached = vec![AttachedSession { agent_id: "a_live".into(), session_id: "ses_1".into(), since: now() }];
+        h.resync("m1", vec![prof("a_keep", AgentMode::Interactive), prof("a_live", AgentMode::Interactive)], attached, vec![]).unwrap();
+        assert_eq!(col(&h, "SELECT agent_id FROM agents ORDER BY agent_id"), ["a_keep", "a_live", "b_other"]);
+        assert_eq!(retired(&h), ["a_gone"]);
+
+        // Removed, then a new agent under the same name (new id), already attached: the old
+        // record goes first, so the new one is accepted and its session registered.
+        let mut fresh = prof("a_new", AgentMode::Interactive);
+        fresh.name = "a_keep".into();
+        let attached = vec![AttachedSession { agent_id: "a_new".into(), session_id: "ses_2".into(), since: now() }];
+        h.resync("m1", vec![fresh, prof("a_live", AgentMode::Interactive)], attached, vec![]).unwrap();
+        assert_eq!(col(&h, "SELECT agent_id || '/' || name || '/' || state FROM agents WHERE machine_id='m1' ORDER BY agent_id"), ["a_live/a_live/offline", "a_new/a_keep/online"]);
+        assert!(!h.outq.iter().any(|(_, f)| matches!(f, HubToNode::ResyncAck { outcomes } if outcomes.iter().any(|o| o.outcome == "rejected"))));
+    }
+
+    #[test]
+    fn housekeeping_forgets_silent_pcs_and_trims_old_history() {
+        let mut h = hub();
+        let at: Ts = "2026-06-01T00:00:00Z".parse().unwrap();
+        let (long_ago, recent) = ("2026-05-01T00:00:00+00:00", "2026-05-31T00:00:00+00:00");
+        machine(&h, "m_silent", long_ago);
+        machine(&h, "m_recent", recent);
+        h.upsert_profile("m_silent", &prof("s_chat", AgentMode::Interactive)).unwrap();
+        h.upsert_profile("m_silent", &prof("s_worker", AgentMode::Worker)).unwrap();
+        let mut mine = prof("s_mine", AgentMode::Interactive);
+        mine.pinned = true;
+        h.upsert_profile("m_silent", &mine).unwrap();
+        h.upsert_profile("m_recent", &prof("r_chat", AgentMode::Interactive)).unwrap();
+        // Expired and old: goes. Recent: stays. Old and expired but the newest row: stays.
+        for (id, created, expires) in [
+            ("m_old", long_ago, "2026-05-02T00:00:00+00:00"),
+            ("m_read_today", long_ago, "2026-05-02T00:00:00+00:00"),
+            ("m_recent", recent, "2026-06-01T00:00:00+00:00"),
+            ("m_last", long_ago, long_ago),
+        ] {
+            h.db.execute(
+                "INSERT INTO messages(msg_id, from_agent, origin_machine, envelope, remote_count, created_at, expires_at) VALUES(?1,'r_chat','m_recent','{}',1,?2,?3)",
+                params![id, created, expires],
+            )
+            .unwrap();
+            h.db.execute("INSERT INTO deliveries(msg_id, recipient, machine_id, pair_seq, state, updated) VALUES(?1,'s_chat','m_silent',1,'acked',?2)", params![id, created])
+                .unwrap();
+        }
+        h.db.execute("UPDATE deliveries SET updated=?1 WHERE msg_id='m_read_today'", params![recent]).unwrap();
+        for (seq, ts) in [(100, long_ago), (101, recent)] {
+            h.db.execute("INSERT INTO events(seq, ts, body) VALUES(?1,?2,'{}')", params![seq, ts]).unwrap();
+        }
+        meta_set(&h.db, "seq", "101").unwrap();
+        for (id, created) in [("j_old", "2026-05-01T00:00:00Z"), ("j_new", "2026-05-31T00:00:00Z")] {
+            h.db.execute("INSERT INTO journal(msg_id, machine_id, body) VALUES(?1,'m_recent',?2)", params![id, format!(r#"{{"createdAt":"{created}"}}"#)]).unwrap();
+        }
+        for (hash, expires, used) in [("i_stale", long_ago, None), ("i_used", long_ago, Some("m_recent")), ("i_open", "2026-06-02T00:00:00+00:00", None)] {
+            h.db.execute("INSERT INTO invites(token_hash, expires, used_by) VALUES(?1,?2,?3)", params![hash, expires, used]).unwrap();
+        }
+
+        h.housekeeping(at).unwrap();
+
+        assert_eq!(col(&h, "SELECT agent_id FROM agents ORDER BY agent_id"), ["r_chat", "s_mine", "s_worker"]);
+        assert_eq!(retired(&h), ["s_chat"]);
+        assert_eq!(col(&h, "SELECT msg_id FROM messages ORDER BY msg_id"), ["m_last", "m_read_today", "m_recent"]);
+        assert_eq!(col(&h, "SELECT msg_id FROM deliveries ORDER BY msg_id"), ["m_last", "m_read_today", "m_recent"]);
+        assert_eq!(col(&h, "SELECT CAST(seq AS TEXT) FROM events WHERE seq <= 101 ORDER BY seq"), ["101"]);
+        assert_eq!(col(&h, "SELECT msg_id FROM journal"), ["j_new"]);
+        assert_eq!(col(&h, "SELECT token_hash FROM invites ORDER BY token_hash"), ["i_open", "i_used"]);
     }
 }

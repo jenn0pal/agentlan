@@ -83,6 +83,10 @@
       case 'session':
         if (b.status === 'attached') return { icon: '●', cls: 'minor', text: `${who} connected (${str(b.runner) || '?'}${b.role ? ' · role ' + str(b.role) : ''}${b.description ? ' · ' + str(b.description) : ''})` };
         if (b.status === 'updated') return { icon: '●', cls: 'minor', text: `${who} is now role ${str(b.role)}` };
+        if (b.status === 'removed') {
+          const why = { expired: 'no session within the agent expiry', pruned: 'agentlan agent prune', removed: 'agentlan agent rm' }[b.reason] || 'removed';
+          return { icon: '✕', cls: 'minor', text: `${who} removed (${why})` };
+        }
         return { icon: '○', cls: 'minor', text: `${who} disconnected (${typeof b.reason === 'string' ? b.reason : JSON.stringify(b.reason)})` };
       case 'wake':
         return b.phase === 'started'
@@ -93,7 +97,8 @@
       case 'node': return { icon: '⏻', cls: 'minor', text: b.status === 'started' ? `node started (${str(b.version)}${b.withHub ? ', with the server' : ''})` : `node ${str(b.status)}` };
       case 'roster': {
         const n = str(b.handle) || str(b.agent && b.agent.handle) || str(b.machine && b.machine.alias) || '?';
-        return { icon: '⇄', cls: 'minor', text: `${n} ${str(b.kind).replace(/_/g, ' ')}` };
+        const kind = b.kind === 'retired' ? 'removed' : str(b.kind).replace(/_/g, ' ');
+        return { icon: '⇄', cls: 'minor', text: `${n} ${kind}` };
       }
       default: return { icon: '·', cls: 'minor', text: `${str(r.kind)} ${JSON.stringify(b)}` };
     }

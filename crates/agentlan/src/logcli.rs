@@ -150,6 +150,7 @@ pub fn render(r: &ActivityRow) -> String {
             ),
             "updated" => format!("{t}    ● {who} is now role {}", clean(s(b, "role"), false)),
             "ended" => format!("{t}    ○ {who} disconnected ({})", clean(&b["reason"].to_string().replace('"', ""), false)),
+            "removed" => format!("{t}    ✕ {who} removed ({})", removal(s(b, "reason"))),
             other => format!("{t}    {who} session {}", clean(other, false)),
         },
         "wake" => match s(b, "phase") {
@@ -164,7 +165,11 @@ pub fn render(r: &ActivityRow) -> String {
         },
         "roster" => {
             let name = b["handle"].as_str().or(b["agent"]["handle"].as_str()).or(b["machine"]["alias"].as_str()).unwrap_or("?");
-            format!("{t}    ⇄ {} {}", clean(name, false), clean(s(b, "kind"), false).replace('_', " "))
+            let kind = match s(b, "kind") {
+                "retired" => "removed".to_string(),
+                k => clean(k, false).replace('_', " "),
+            };
+            format!("{t}    ⇄ {} {kind}", clean(name, false))
         }
         other => format!("{t}    {} {}", clean(other, false), clean(&b.to_string(), false)),
     };
@@ -174,6 +179,16 @@ pub fn render(r: &ActivityRow) -> String {
             format!("{line}{body}")
         }
         None => line,
+    }
+}
+
+/// Why an agent was removed from its PC (`session` rows with status `removed`).
+fn removal(reason: &str) -> &'static str {
+    match reason {
+        "expired" => "no session within the agent expiry",
+        "pruned" => "`agentlan agent prune`",
+        "removed" => "`agentlan agent rm`",
+        _ => "removed",
     }
 }
 

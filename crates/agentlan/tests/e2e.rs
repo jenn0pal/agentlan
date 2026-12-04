@@ -1683,6 +1683,110 @@ fn dashboard_serves_only_this_pc() {
     assert!(st.contains("200") && body.contains("\"network\":false") && body.contains("pc-one"), "{body}");
 }
 
+/// Identities agents registered themselves (as sessions and subagents do), then left: the
+/// adapter exits, ending their sessions.
+fn self_registered(e: &mut Env, home: &str, alias: &str, names: &[&str]) {
+    let dir = e.root.join(format!("proj-{home}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut m = Mcp::spawn_plain(e, home, alias, &dir);
+    let idx = e.kids.len() - 1;
+    m.init();
+    m.tool("connect", serde_json::json!({}));
+    for n in names {
+        m.tool("register", serde_json::json!({"role": "dev", "name": n}));
+    }
+    e.kill(idx);
+}
+
+/// Agents with no session go: now with `agent prune` / `agent rm`, or on their own after the
+/// agent expiry. Their PC drops the profile and its unread mail; the server and the other
+/// PC forget them (also in a fresh snapshot). Live agents, profiles made with `agent add`
+/// and a quiet session kept open across a node restart all stay.
+#[test]
+fn idle_agents_are_removed_everywhere() {
+    let mut e = Env::new();
+    e.network(&[("n1", "pc-one"), ("n2", "pc-two")]);
+    e.run("n1", &["agent", "add", "live", "--role", "dev"]);
+    e.run("n1", &["agent", "add", "mine", "--role", "dev"]);
+    e.run("n1", &["agent", "add", "wk", "--role", "build", "--mode", "worker"]);
+    e.run("n2", &["agent", "add", "peer", "--role", "dev"]);
+    let n1 = e.start_node("n1");
+    let n2 = e.start_node("n2");
+    wait_until("both nodes ready", T, || e.status("n1")["hub"] == "ready" && e.status("n2")["hub"] == "ready");
+    self_registered(&mut e, "n1", "pc-one", &["old-a", "old-b"]);
+    let live = e.stream("n1", &["attach", "live", "--json"]);
+    expect(&live, "live attached", T, |v| v["event"] == "attached");
+    let on_n2 = |e: &Env, h: &str| e.json("n2", &["ls", "--json"])["agents"].as_array().unwrap().iter().any(|a| a["handle"] == h);
+    let local = |e: &Env| -> Vec<String> {
+        let mut v: Vec<String> = e.json("n1", &["agent", "ls", "--json"]).as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect();
+        v.sort();
+        v
+    };
+    wait_until("n1's agents visible on n2", T, || on_n2(&e, "old-a@pc-one") && on_n2(&e, "live@pc-one"));
+    e.json("n2", &["send", "--as", "peer", "@old-a@pc-one", "anyone there?", "--subject", "ping", "--json"]);
+    wait_until("mail waiting for old-a", T, || inbox_subjects(&e, "n1", "old-a") == ["ping"]);
+
+    // A dry run lists only self-registered agents without a session.
+    let dry = e.json("n1", &["agent", "prune", "--days", "0", "--dry-run", "--json"]);
+    let mut would: Vec<&str> = dry["agents"].as_array().unwrap().iter().map(|a| a["handle"].as_str().unwrap()).collect();
+    would.sort();
+    assert_eq!(would, ["old-a@pc-one", "old-b@pc-one"], "{dry}");
+    assert_eq!(local(&e), ["live", "mine", "old-a", "old-b", "wk"]);
+
+    // A live agent can't be removed.
+    let out = e.cmd("n1", &["agent", "rm", "live", "--json"]).output().unwrap();
+    assert!(!out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["kept"][0]["handle"], "live@pc-one", "{v}");
+
+    let done = e.json("n1", &["agent", "prune", "--days", "0", "--json"]);
+    assert_eq!(done["agents"].as_array().unwrap().len(), 2, "{done}");
+    assert_eq!(local(&e), ["live", "mine", "wk"]);
+    wait_until("n2 forgets them", T, || !on_n2(&e, "old-a@pc-one") && !on_n2(&e, "old-b@pc-one"));
+    assert!(on_n2(&e, "live@pc-one") && on_n2(&e, "mine@pc-one") && on_n2(&e, "wk@pc-one"));
+    // The live session carried on across the resync.
+    assert_eq!(e.status("n1")["sessions"].as_array().unwrap().len(), 1);
+    assert!(log_rows(&e, "n1", &["--json"]).iter().any(|r| r["kind"] == "session" && r["body"]["status"] == "removed" && r["body"]["handle"] == "old-a@pc-one"));
+    // Mail to a removed agent is refused rather than stored.
+    let r = e.json("n2", &["send", "--as", "peer", "@old-a@pc-one", "still there?", "--json"]);
+    assert_ne!(r["remote"]["status"], "accepted", "{r}");
+
+    // By name, profiles made with `agent add` go too (worker or not).
+    e.run("n1", &["agent", "rm", "wk", "mine"]);
+    wait_until("n2 forgets them too", T, || !on_n2(&e, "wk@pc-one") && !on_n2(&e, "mine@pc-one"));
+
+    // A fresh snapshot from the server no longer has them.
+    e.kill(n2);
+    e.start_node("n2");
+    wait_until("n2 ready again", T, || e.status("n2")["hub"] == "ready" && on_n2(&e, "live@pc-one"));
+    assert!(!on_n2(&e, "old-a@pc-one") && !on_n2(&e, "wk@pc-one"));
+
+    // On their own, with a ~17 s expiry: an idle agent goes; one whose session stays open
+    // (quietly, past the expiry) stays, also when the node restarts under it.
+    e.kill(n1);
+    let short = [("AGENTLAN_AGENT_EXPIRY_DAYS", "0.0002"), ("AGENTLAN_HOUSEKEEPING_MS", "300")];
+    let n1 = e.start_node_with("n1", &short);
+    wait_until("n1 ready", T, || e.status("n1")["hub"] == "ready");
+    self_registered(&mut e, "n1", "pc-one", &["stale"]);
+    let dir = e.root.join("proj-keeper");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut keeper = Mcp::spawn_plain(&mut e, "n1", "pc-one", &dir);
+    keeper.init();
+    keeper.tool("connect", serde_json::json!({}));
+    keeper.tool("register", serde_json::json!({"role": "dev", "name": "keeper"}));
+    wait_until("stale visible on n2", T, || on_n2(&e, "stale@pc-one"));
+    wait_until("stale expires everywhere", Duration::from_secs(40), || !local(&e).contains(&"stale".to_string()) && !on_n2(&e, "stale@pc-one"));
+    assert!(local(&e).contains(&"keeper".to_string()) && on_n2(&e, "keeper@pc-one"));
+    e.kill(n1);
+    e.start_node_with("n1", &short);
+    wait_until("n1 ready after the restart", T, || e.status("n1")["hub"] == "ready");
+    assert!(local(&e).contains(&"keeper".to_string()), "a quiet session's agent must survive a node restart");
+    // Its adapter re-attaches on the next call.
+    keeper.tool("whoami", serde_json::json!({}));
+    let online = |e: &Env| e.json("n2", &["ls", "--json"])["agents"].as_array().unwrap().iter().any(|a| a["handle"] == "keeper@pc-one" && a["state"] == "online");
+    wait_until("keeper online again", T, || online(&e));
+}
+
 /// The background service's process (`service run`, what launchd or systemd start): it
 /// runs the server and this PC's node as `agentlan up` does, a second copy fails instead
 /// of fighting the first, and SIGTERM (the manager stopping it) stops it cleanly with exit

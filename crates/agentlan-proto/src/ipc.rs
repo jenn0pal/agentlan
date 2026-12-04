@@ -70,6 +70,18 @@ pub enum IpcOp {
     WakeNow { agent: String },
     /// Wake configuration and state of this node's workers.
     WakeStatus,
+    /// Remove agents from this PC (never one with a live session): profile, unread mail
+    /// and wake setup; the server forgets them on the next resync. With `names`: those
+    /// agents (any mode). Otherwise: interactive agents with no activity for `idleDays`
+    /// (0 = every one without a session). `dryRun` only reports what would go.
+    ForgetAgents {
+        #[serde(default)]
+        names: Vec<String>,
+        #[serde(default)]
+        idle_days: Option<f64>,
+        #[serde(default)]
+        dry_run: bool,
+    },
     Detach,
     Whoami,
     Status,
