@@ -486,7 +486,16 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                     bail!("'{pc}' is this PC, the server itself; revoking it would cut off its own agents");
                 }
                 let (mid, alias) = agentlan_hub::revoke(home, &pc)?;
-                println!("✓ revoked {alias} ({mid}): its agents are removed and it can't reconnect");
+                // A running server carries it out within a tick; report what actually happened.
+                let t = std::time::Instant::now();
+                while !agentlan_hub::revoke_applied(home, &mid)? && t.elapsed() < Duration::from_secs(3) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if agentlan_hub::revoke_applied(home, &mid)? {
+                    println!("✓ revoked {alias} ({mid}): its connection is closed, its agents are removed, and it can't reconnect");
+                } else {
+                    println!("✓ revoked {alias} ({mid}): it can't connect again; its agents are removed when the server next runs");
+                }
             }
         },
         Cmd::Up { name, listen, advertise, tailscale, alias } => {

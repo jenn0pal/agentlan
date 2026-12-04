@@ -235,22 +235,25 @@ pub async fn is_running(home: &Path) -> bool {
 /// A log past this size is copied to `<name>.log.1` (replacing the last one) and emptied.
 const LOG_MAX: u64 = 5 << 20;
 
-/// Keep the logs from growing forever: this node's, each woken worker's, and the background
-/// service's (launchd's output file; its process runs this node). Copy, then empty in place
-/// rather than rename: the writers keep their append-mode handles open.
-/// shortcut: lines written between the copy and the emptying are lost; fine for logs.
+/// Keep this node's log and each woken worker's from growing forever (the background
+/// service trims its own the same way).
 pub fn trim_logs(home: &Path) {
     let dir = node_dir(home);
-    let mut files = vec![dir.join("node.log"), home.join("service.log")];
+    let mut files = vec![dir.join("node.log")];
     if let Ok(rd) = std::fs::read_dir(dir.join("wake")) {
         files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "log")));
     }
-    for f in files {
-        if std::fs::metadata(&f).is_ok_and(|m| m.len() > LOG_MAX) {
-            let r = std::fs::copy(&f, f.with_extension("log.1")).and_then(|_| std::fs::OpenOptions::new().write(true).open(&f)?.set_len(0));
-            if let Err(e) = r {
-                tracing::warn!("node: couldn't trim {}: {e}", f.display());
-            }
+    files.iter().for_each(|f| trim_log(f));
+}
+
+/// A log past `LOG_MAX`: copy it to `<name>.log.1`, then empty it in place rather than
+/// rename it, because its writers keep append-mode handles open.
+/// shortcut: lines written between the copy and the emptying are lost; fine for logs.
+pub fn trim_log(f: &Path) {
+    if std::fs::metadata(f).is_ok_and(|m| m.len() > LOG_MAX) {
+        let r = std::fs::copy(f, f.with_extension("log.1")).and_then(|_| std::fs::OpenOptions::new().write(true).open(f)?.set_len(0));
+        if let Err(e) = r {
+            tracing::warn!("couldn't trim {}: {e}", f.display());
         }
     }
 }
@@ -486,7 +489,7 @@ mod version_tests {
         let wake = node_dir(&home).join("wake");
         std::fs::create_dir_all(&wake).unwrap();
         let big = vec![b'x'; (LOG_MAX + 1) as usize];
-        for f in [node_dir(&home).join("node.log"), home.join("service.log"), wake.join("w.log")] {
+        for f in [node_dir(&home).join("node.log"), wake.join("w.log")] {
             std::fs::write(&f, &big).unwrap();
         }
         std::fs::write(wake.join("small.log"), "keep").unwrap();
@@ -494,10 +497,9 @@ mod version_tests {
         let mut held = std::fs::OpenOptions::new().append(true).open(wake.join("w.log")).unwrap();
         trim_logs(&home);
         std::io::Write::write_all(&mut held, b"after").unwrap();
-        for f in [node_dir(&home).join("node.log"), home.join("service.log")] {
-            assert_eq!(std::fs::metadata(&f).unwrap().len(), 0, "{}", f.display());
-            assert_eq!(std::fs::metadata(f.with_extension("log.1")).unwrap().len(), LOG_MAX + 1);
-        }
+        let f = node_dir(&home).join("node.log");
+        assert_eq!(std::fs::metadata(&f).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(f.with_extension("log.1")).unwrap().len(), LOG_MAX + 1);
         assert_eq!(std::fs::read_to_string(wake.join("w.log")).unwrap(), "after");
         assert_eq!(std::fs::read_to_string(wake.join("small.log")).unwrap(), "keep");
         let _ = std::fs::remove_dir_all(&home);

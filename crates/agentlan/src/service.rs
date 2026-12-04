@@ -107,6 +107,16 @@ async fn run(home: &Path) -> Result<()> {
         println!("{} starting this PC's node", stamp());
         Some(tokio::spawn(async move { agentlan_node::run_opts(&node_home, agentlan_node::RunOpts { with_hub: true }).await }))
     };
+    // launchd writes service.log for this process: keep it from growing forever.
+    let log = log_path(home);
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(agentlan_proto::housekeeping_every());
+        loop {
+            every.tick().await;
+            let log = log.clone();
+            let _ = tokio::task::spawn_blocking(move || agentlan_node::trim_log(&log)).await;
+        }
+    });
     let stop = stop_signal();
     tokio::pin!(stop);
     loop {
@@ -315,9 +325,9 @@ async fn status(home: &Path, as_json: bool) -> Result<()> {
         Some(l) => server_ok(&h, l, node.as_ref()).await,
         None => false,
     };
-    // With this PC's node stopped the server can't be verified, only seen listening.
+    // Not verified (this PC's node is stopped, or not connected to it): is the port open?
     let listening = match &listen {
-        Some(l) if !serving && node.is_none() => port_open(l).await,
+        Some(l) if !serving => port_open(l).await,
         _ => serving,
     };
     let node_version = node.as_ref().and_then(|n| n["version"].as_str().map(String::from));
@@ -356,7 +366,8 @@ async fn status(home: &Path, as_json: bool) -> Result<()> {
     if let Some(l) = &listen {
         let state = match (serving, listening) {
             (true, _) => "answering",
-            (false, true) => "listening; not verified while this PC's node is stopped",
+            (false, true) if node.is_none() => "listening; not verified while this PC's node is stopped",
+            (false, true) => "listening, but this PC's node isn't connected to it",
             (false, false) => "not answering",
         };
         println!("  server: {l} ({state})");

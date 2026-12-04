@@ -113,6 +113,12 @@ pub fn revoke(home: &Path, pc: &str) -> Result<(String, String)> {
     Ok((mid, alias))
 }
 
+/// Has the running server carried out a revoke (agents removed, connection closed)?
+pub fn revoke_applied(home: &Path, machine_id: &str) -> Result<bool> {
+    let db = agentlan_store::open(&hub_dir(home).join("hub.db"))?;
+    Ok(db.query_row("SELECT state FROM machines WHERE machine_id=?1", params![machine_id], |r| r.get::<_, String>(0))? == "revoked")
+}
+
 /// Exclusive advisory lock on `path` (released when the process exits).
 pub fn lock_file(path: &Path) -> Result<std::fs::File> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
