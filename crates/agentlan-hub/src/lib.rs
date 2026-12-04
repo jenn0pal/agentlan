@@ -191,12 +191,14 @@ pub async fn run_with_ready(home: &Path, listen_override: Option<String>, ready:
 /// these, so at most one warning a minute reaches the log; the rest are debug lines.
 fn log_unknown_peer(peer: SocketAddr, e: &anyhow::Error) {
     static LAST: AtomicU64 = AtomicU64::new(0);
+    // The error can quote what the peer sent (an unknown frame type): one short, plain line.
+    let e: String = format!("{e:#}").chars().filter(|c| !c.is_control()).take(200).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let last = LAST.load(Ordering::Relaxed);
     if now >= last + 60 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        warn!("hub: connection from {peer} failed before it identified itself: {e:#} (more in the next minute are logged at debug level)");
+        warn!("hub: connection from {peer} failed before it identified itself: {e} (more in the next minute are logged at debug level)");
     } else {
-        debug!("hub: connection from {peer} failed before it identified itself: {e:#}");
+        debug!("hub: connection from {peer} failed before it identified itself: {e}");
     }
 }
 
