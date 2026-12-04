@@ -158,7 +158,9 @@ pub fn check_no_secrets(fields: &[&str]) -> Result<()> {
 /// Insert or replace the AgentLAN block in each file. Returns (file, outcome).
 pub fn write(root: &Path, files: &[String], block: &str) -> Result<Vec<(String, &'static str)>> {
     check_no_secrets(&[block])?;
-    let mut out = vec![];
+    // Pass 1 validates every target and computes its content; pass 2 writes, so a bad
+    // later file can't leave earlier ones already rewritten.
+    let mut plan = vec![];
     for f in files {
         if !FILES.contains(&f.as_str()) {
             bail!("setup only writes {} (got '{f}')", FILES.join(" or "));
@@ -175,8 +177,8 @@ pub fn write(root: &Path, files: &[String], block: &str) -> Result<Vec<(String, 
         };
         let (next, what) = match &cur {
             None => (block.to_string(), "created"),
-            Some(s) => match (s.find(BEGIN), s.find(END)) {
-                (Some(a), Some(z)) if z > a => {
+            Some(s) => match s.find(BEGIN).map(|a| (a, s[a..].find(END).map(|z| z + a))) {
+                Some((a, Some(z))) => {
                     let tail = &s[z + END.len()..];
                     let tail = tail.strip_prefix('\n').unwrap_or(tail);
                     let next = format!("{}{}{}", &s[..a], block, tail);
@@ -195,6 +197,10 @@ pub fn write(root: &Path, files: &[String], block: &str) -> Result<Vec<(String, 
                 }
             },
         };
+        plan.push((f, path, next, what));
+    }
+    let mut out = vec![];
+    for (f, path, next, what) in plan {
         if what != "unchanged" {
             // A fresh, exclusive temp file (create_new fails on any existing path,
             // including a planted symlink), then an atomic rename over the target.
@@ -280,5 +286,35 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tmpdir(n: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("agl-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn end_marker_before_begin_does_not_append_again() {
+        let d = tmpdir("endfirst");
+        std::fs::write(d.join("CLAUDE.md"), format!("note: {END}\n")).unwrap();
+        let files = vec!["CLAUDE.md".to_string()];
+        let block = format!("{BEGIN}\nx\n{END}\n");
+        write(&d, &files, &block).unwrap();
+        assert_eq!(write(&d, &files, &block).unwrap()[0].1, "unchanged");
+        let s = std::fs::read_to_string(d.join("CLAUDE.md")).unwrap();
+        assert_eq!(s.matches(BEGIN).count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bad_later_file_leaves_earlier_untouched() {
+        let d = tmpdir("atomic");
+        std::fs::write(d.join("elsewhere"), "x").unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("AGENTS.md")).unwrap();
+        let files = vec!["CLAUDE.md".to_string(), "AGENTS.md".to_string()];
+        assert!(write(&d, &files, &format!("{BEGIN}\nx\n{END}\n")).is_err());
+        assert!(!d.join("CLAUDE.md").exists());
     }
 }

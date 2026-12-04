@@ -204,14 +204,24 @@ pub async fn run(home: &Path, event: &str, agent: &str) -> Result<()> {
     Ok(())
 }
 
+/// POSIX single-quote a string (an embedded `'` becomes `'\''`).
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn hook_cmd(exe: &str, home: Option<&Path>, ev: &str, agent: &str) -> String {
+    let home_arg = home.map(|h| format!(" --home {}", sh_quote(&h.to_string_lossy()))).unwrap_or_default();
+    format!("{}{home_arg} hook claude {ev} --agent {}", sh_quote(exe), sh_quote(agent))
+}
+
 /// `agentlan hooks print claude --agent X` — print a settings snippet; never writes files.
 pub fn print(home: &Path, runner: &str, agent: &str, home_explicit: bool) -> Result<()> {
     if runner != "claude" && runner != "claude-code" {
         bail!("only Claude Code hooks are supported (runner 'claude')");
     }
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-    let home_arg = if home_explicit { format!(" --home '{}'", home.display()) } else { String::new() };
-    let cmd = |ev: &str| format!("'{exe}'{home_arg} hook claude {ev} --agent {agent}");
+    let home_arg = home_explicit.then_some(home);
+    let cmd = |ev: &str| hook_cmd(&exe, home_arg, ev, agent);
     let worker = agent != "auto"
         && agentlan_node::load_profiles(home)?.agents.iter().any(|p| p.name == agent && p.mode == agentlan_proto::records::AgentMode::Worker);
     let mut hooks = json!({
@@ -229,4 +239,17 @@ pub fn print(home: &Path, runner: &str, agent: &str, home_explicit: bool) -> Res
     );
     println!("{}", serde_json::to_string_pretty(&json!({"hooks": hooks}))?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_command_survives_an_apostrophe_in_paths() {
+        let cmd = hook_cmd("/opt/o'neil/agentlan", Some(Path::new("/Users/o'neil/a b")), "stop", "we ird;x");
+        let out = std::process::Command::new("sh").arg("-c").arg(format!("printf '%s|' {}", cmd.replace(" hook claude ", " "))).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/opt/o'neil/agentlan|--home|/Users/o'neil/a b|stop|--agent|we ird;x|");
+    }
 }

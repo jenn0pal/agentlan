@@ -1317,15 +1317,25 @@ impl NodeState {
         if rank(ds(state)) <= rank(&cur) {
             return Ok(());
         }
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute("UPDATE inbox SET state=?1 WHERE agent_id=?2 AND msg_id=?3", params![ds(state), agent, msg_id])?;
-        if remote != 0 {
-            tx.execute(
-                "INSERT INTO outbox(kind, msg_id, body) VALUES('receipt', ?1, ?2)",
-                params![msg_id, json!({"recipient": agent, "state": state}).to_string()],
-            )?;
+        // Inside a caller's transaction (inbox marking many rows), join it: one disk sync, not one per row.
+        let own = self.db.is_autocommit();
+        if own {
+            self.db.execute_batch("BEGIN IMMEDIATE")?;
         }
-        tx.commit()?;
+        let r = (|| -> Result<()> {
+            self.db.execute("UPDATE inbox SET state=?1 WHERE agent_id=?2 AND msg_id=?3", params![ds(state), agent, msg_id])?;
+            if remote != 0 {
+                self.db.execute(
+                    "INSERT INTO outbox(kind, msg_id, body) VALUES('receipt', ?1, ?2)",
+                    params![msg_id, json!({"recipient": agent, "state": state}).to_string()],
+                )?;
+            }
+            Ok(())
+        })();
+        if own {
+            self.db.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        }
+        r?;
         match self.envelope(msg_id) {
             Some(env) => self.activity("state", Some(agent), Some(&env), json!({"state": ds(state)})),
             None => self.activity("state", Some(agent), None, json!({"state": ds(state), "msgId": msg_id})),
@@ -1571,10 +1581,16 @@ impl NodeState {
                     st.query_map(params![p.agent_id, arg, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
                 };
                 let mut msgs = Vec::new();
-                for (mid, env) in rows {
-                    self.mark(&p.agent_id, &mid, DeliveryState::Surfaced)?;
-                    msgs.push(serde_json::from_str::<Value>(&env)?);
-                }
+                self.db.execute_batch("BEGIN IMMEDIATE")?;
+                let r = (|| -> Result<()> {
+                    for (mid, env) in rows {
+                        self.mark(&p.agent_id, &mid, DeliveryState::Surfaced)?;
+                        msgs.push(serde_json::from_str::<Value>(&env)?);
+                    }
+                    Ok(())
+                })();
+                self.db.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+                r?;
                 self.pump()?;
                 Ok(Some(json!({"agent": self.handle_of(&p), "messages": msgs, "unread": self.unread_count(&p.agent_id)?})))
             }

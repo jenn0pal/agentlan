@@ -106,8 +106,8 @@ pub struct Adapter {
     worker: bool,
 }
 
-/// The tools a woken worker gets.
-pub const WORKER_TOOLS: [&str; 9] = ["whoami", "list_agents", "list_machines", "send", "request", "reply", "inbox", "wait_for_message", "ack"];
+// The tools a woken worker gets: the same list the node approves for it.
+use agentlan_node::wake::TOOLS as WORKER_TOOLS;
 
 /// Resolve `--agent auto`: the profile whose runner matches (any, if not given) and whose
 /// project matches the git remote of the working directory.
@@ -347,7 +347,7 @@ fn base_tools() -> Vec<Tool> {
                     "subject":{"type":"string"},
                     "intent":{"type":"string","enum":["ask","request","handoff"],"default":"request"},
                     "waitS":{"type":"integer","minimum":1,"maximum":MAX_WAIT_S,"default":30},
-                    "replyWithinS":{"type":"integer","minimum":10,"default":600,"description":"How long the recipient has to answer (sets replyBy)."}
+                    "replyWithinS":{"type":"integer","minimum":10,"maximum":604800,"default":600,"description":"How long the recipient has to answer (sets replyBy)."}
                 },
                 "required":["to","text"]
             })),
@@ -883,7 +883,7 @@ impl Adapter {
                 let Some(text) = arg(&args, "text") else {
                     return self.error("INVALID", "text is required");
                 };
-                let within = args.get("replyWithinS").and_then(|v| v.as_i64()).unwrap_or(600).max(10);
+                let within = reply_within_s(&args);
                 let draft = SendDraft {
                     to: Some(to),
                     intent: Some(arg(&args, "intent").unwrap_or("request").to_string()),
@@ -1093,5 +1093,24 @@ impl ServerHandler for Adapter {
             }
         }
         Ok(r.into())
+    }
+}
+
+/// Seconds the recipient has to answer; clamped so `now() + within` can't overflow.
+fn reply_within_s(args: &serde_json::Map<String, Value>) -> i64 {
+    args.get("replyWithinS").and_then(|v| v.as_i64()).unwrap_or(600).clamp(10, 7 * 86400)
+}
+
+#[cfg(test)]
+mod reply_within_tests {
+    use super::*;
+
+    #[test]
+    fn reply_within_is_clamped() {
+        let w = |v: Value| reply_within_s(&serde_json::json!({ "replyWithinS": v }).as_object().unwrap().clone());
+        assert_eq!(w(serde_json::json!(10_000_000_000_000i64)), 604800);
+        assert_eq!(w(serde_json::json!(1)), 10);
+        assert_eq!(reply_within_s(&Default::default()), 600);
+        let _ = agentlan_proto::now() + chrono::Duration::seconds(w(serde_json::json!(i64::MAX)));
     }
 }
