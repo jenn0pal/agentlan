@@ -326,6 +326,9 @@ impl NodeState {
     }
 
     pub fn run(mut self, mut rx: mpsc::UnboundedReceiver<NCmd>, stop: tokio::sync::oneshot::Sender<()>) {
+        if let Err(e) = self.reconcile_wakes() {
+            warn!("wake: couldn't check for workers with unread mail: {e:#}");
+        }
         while let Some(c) = rx.blocking_recv() {
             if let Err(e) = self.handle(c) {
                 warn!("node: command failed: {e:#}");
@@ -1960,6 +1963,26 @@ impl NodeState {
         Ok(())
     }
 
+    /// At startup: a wake scheduled before the node stopped lived only in memory, and the
+    /// mail that asked for it is already stored (a redelivery is deduplicated), so it would
+    /// never come back. Schedule one for each wake-enabled worker with mail it has never
+    /// seen, outside paused threads. Mail it saw and left is not a reason to wake it again.
+    fn reconcile_wakes(&mut self) -> Result<()> {
+        let mut st = self.db.prepare(
+            "SELECT DISTINCT i.agent_id FROM inbox i JOIN messages m USING(msg_id) WHERE i.state='stored'
+               AND NOT EXISTS (SELECT 1 FROM paused p WHERE p.key = 'thread:' || json_extract(m.envelope, '$.threadId'))",
+        )?;
+        let agents: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        drop(st);
+        let due = Instant::now() + WakeLimits::from_env().debounce;
+        for a in agents {
+            if self.wake_enabled(&a).is_some() {
+                self.wake_due.entry(a).or_insert(due);
+            }
+        }
+        Ok(())
+    }
+
     fn record_wake(&self, agent: &str, rev: Option<u64>, outcome: &str, seconds: f64, session: Option<Option<String>>) {
         self.activity("wake", Some(agent), None, json!({"phase": "finished", "outcome": outcome, "seconds": seconds}));
         let rec = crate::wake::WakeRecord { at: now().to_rfc3339(), outcome: outcome.to_string(), seconds };
@@ -2631,6 +2654,33 @@ mod tests {
             }
             assert!(st.waiters.is_empty());
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_wake_lost_in_a_restart_is_scheduled_again() {
+        let (mut st, home) = test_state("rewake");
+        let w = crate::add_agent(&home, "wk", "build", None, "generic", AgentMode::Worker).unwrap().agent_id;
+        let me = crate::add_agent(&home, "me", "dev", None, "generic", AgentMode::Interactive).unwrap().agent_id;
+        crate::update_profiles(&home, |pf| {
+            pf.agents.iter_mut().filter(|p| p.agent_id == w).for_each(|p| p.capabilities.push("wake".into()));
+            Ok(())
+        })
+        .unwrap();
+        st.reload_profiles();
+        let mut paused = mail("msg_paused");
+        paused.thread_id = "thr_paused".into();
+        st.db.execute("INSERT INTO paused(key, paused_at, reason) VALUES('thread:thr_paused', ?1, 'loop')", params![now().to_rfc3339()]).unwrap();
+        assert!(st.store_inbox(&w, &paused, false).unwrap());
+        assert!(st.store_inbox(&me, &mail("msg_me"), false).unwrap());
+        // The node "restarted": nothing in memory, mail on disk.
+        st.wake_due.clear();
+        st.reconcile_wakes().unwrap();
+        assert!(st.wake_due.is_empty(), "paused thread, and not a worker");
+        assert!(st.store_inbox(&w, &mail("msg_new"), false).unwrap());
+        st.wake_due.clear();
+        st.reconcile_wakes().unwrap();
+        assert_eq!(st.wake_due.keys().collect::<Vec<_>>(), [&w]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
