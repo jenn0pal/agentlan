@@ -82,6 +82,7 @@ pub(crate) async fn run(
     peer: Peer<RoleServer>,
     runner: Arc<OnceLock<Runner>>,
     codex_thread: Arc<Mutex<Option<String>>>,
+    ready: Arc<tokio::sync::Notify>,
     idents: Arc<tokio::sync::Mutex<Vec<crate::Ident>>>,
 ) {
     if disabled() {
@@ -91,6 +92,13 @@ pub(crate) async fn run(
     let mut pending: HashMap<String, Batch> = HashMap::new();
     let mut last_sent: HashMap<String, Instant> = HashMap::new();
     let mut hourly: HashMap<String, (u64, u32)> = HashMap::new();
+    // Until the host is known (and, for Codex, its thread), notices wait here: nothing is
+    // dropped or counted against the hourly limit, and `ready` wakes the loop.
+    let can_deliver = || match runner.get() {
+        None => false,
+        Some(Runner::Codex) => codex_thread.lock().unwrap().is_some(),
+        Some(_) => true,
+    };
     loop {
         let now = Instant::now();
         let due_at = |name: &String, b: &Batch| -> Instant {
@@ -98,7 +106,7 @@ pub(crate) async fn run(
             let gap = last_sent.get(name).map(|t| *t + MIN_GAP).unwrap_or(now);
             quiet.max(gap)
         };
-        let next = pending.iter().map(|(n, b)| due_at(n, b)).min();
+        let next = if can_deliver() { pending.iter().map(|(n, b)| due_at(n, b)).min() } else { None };
         tokio::select! {
             m = rx.recv() => {
                 let Some((name, data)) = m else { break };
@@ -119,6 +127,10 @@ pub(crate) async fn run(
                     None => std::future::pending::<()>().await,
                 }
             } => {}
+            _ = ready.notified() => {}
+        }
+        if !can_deliver() {
+            continue;
         }
         let now = Instant::now();
         let due: Vec<String> = pending.iter().filter(|(n, b)| due_at(n, b) <= now).map(|(n, _)| n.clone()).collect();
@@ -156,11 +168,8 @@ pub(crate) async fn run(
                         .map_err(|e| anyhow!("{e}"))
                 }
                 Runner::Codex => {
-                    let thread = codex_thread.lock().unwrap().clone();
-                    match thread {
-                        Some(t) => codex_inject(&t, &text).await,
-                        None => Err(anyhow!("the Codex thread id isn't known yet (it arrives with the first tool call)")),
-                    }
+                    let thread = codex_thread.lock().unwrap().clone().unwrap_or_default(); // known: can_deliver
+                    codex_inject(&thread, &text).await
                 }
                 Runner::Generic => Ok("none (this client has no push channel)"),
             };

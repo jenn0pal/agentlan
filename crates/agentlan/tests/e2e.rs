@@ -1312,6 +1312,24 @@ fn notification(rx: &mpsc::Receiver<Value>, method: &str, max: Duration) -> Opti
 /// Live delivery to an open Claude Code session: new mail is pushed as a channel
 /// notification carrying a pointer only (never the message text); mail a waiting call
 /// already took isn't pushed.
+/// A session started for a ready-made profile (`mcp --agent X`, no `--runner`) is pointed at
+/// mail that arrives before its first tool call: the host is known from the handshake.
+#[test]
+fn live_delivery_before_the_first_tool_call() {
+    let mut e = Env::new();
+    e.network(&[("n1", "pc-one")]);
+    e.run("n1", &["agent", "add", "lead", "--role", "lead"]);
+    e.run("n1", &["agent", "add", "peer", "--role", "peer"]);
+    e.start_node("n1");
+    let cmd = e.cmd("n1", &["mcp", "--agent", "lead"]);
+    let mut a = Mcp::spawn_cmd(&mut e, cmd);
+    a.init_as("claude-code");
+    std::thread::sleep(Duration::from_millis(300));
+    e.json("n1", &["send", "--as", "peer", "@lead@pc-one", "early mail", "--json"]);
+    let n = notification(&a.rx, "notifications/claude/channel", Duration::from_secs(10)).expect("channel notification before any tool call");
+    assert!(n["params"]["content"].as_str().unwrap().contains("1 new message for lead"), "{n}");
+}
+
 #[test]
 fn live_delivery_pushes_a_channel_pointer() {
     let mut e = Env::new();

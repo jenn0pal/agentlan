@@ -94,6 +94,9 @@ pub struct Adapter {
     /// The Codex thread this session runs in (from tool calls' `_meta.threadId`), for live
     /// delivery into it.
     codex_thread: Arc<std::sync::Mutex<Option<String>>>,
+    /// Poked when the runner or the Codex thread becomes known: live delivery holds new-mail
+    /// notices until it can deliver them.
+    live_ready: Arc<tokio::sync::Notify>,
     /// New-mail pushes from every identity's node connection, for live delivery.
     live_tx: client::PushSink,
     idents: Arc<tokio::sync::Mutex<Vec<Ident>>>,
@@ -191,6 +194,7 @@ pub async fn serve(home: PathBuf, agent: Option<String>, runner: Option<Runner>,
         let _ = cell.set(r);
     }
     let codex_thread = Arc::new(std::sync::Mutex::new(None));
+    let live_ready = Arc::new(tokio::sync::Notify::new());
     let anon = Arc::new(NodeClient::new(home.clone(), Bind::None, rkey, host_pid));
     let adapter = Adapter {
         home,
@@ -198,6 +202,7 @@ pub async fn serve(home: PathBuf, agent: Option<String>, runner: Option<Runner>,
         host_pid,
         runner: cell.clone(),
         codex_thread: codex_thread.clone(),
+        live_ready: live_ready.clone(),
         live_tx,
         idents: Arc::new(tokio::sync::Mutex::new(idents)),
         anon,
@@ -206,9 +211,14 @@ pub async fn serve(home: PathBuf, agent: Option<String>, runner: Option<Runner>,
     };
     let idents = adapter.idents.clone();
     let service = adapter.serve(rmcp::transport::stdio()).await.map_err(|e| anyhow::anyhow!("mcp init failed: {e}"))?;
+    // The host named itself in the handshake (revisions that have one): no need to wait for
+    // its first tool call to know how to reach it.
+    if let Some(info) = service.peer().peer_info() {
+        cell.get_or_init(|| runner_for_client(&info.client_info.name));
+    }
     // Point this session at new mail as it arrives (woken workers are prompted by the node).
     if !worker {
-        tokio::spawn(live::run(live_rx, service.peer().clone(), cell, codex_thread, idents));
+        tokio::spawn(live::run(live_rx, service.peer().clone(), cell, codex_thread, live_ready, idents));
     }
     service.waiting().await?;
     Ok(())
@@ -1068,16 +1078,8 @@ impl ServerHandler for Adapter {
             }
         }
         // Pick the message format from the host (Claude Code, Codex, …) unless --runner set it.
-        self.runner.get_or_init(|| {
-            let n = context.client_info().map(|i| i.name.to_lowercase()).unwrap_or_default();
-            if n.contains("claude") {
-                Runner::Claude
-            } else if n.contains("codex") {
-                Runner::Codex
-            } else {
-                Runner::Generic
-            }
-        });
+        self.runner.get_or_init(|| runner_for_client(&context.client_info().map(|i| i.name.clone()).unwrap_or_default()));
+        self.live_ready.notify_one();
         let args = request.arguments.unwrap_or_default();
         if self.worker && !WORKER_TOOLS.contains(&request.name.as_ref()) {
             return Ok(self.error("NOT_AVAILABLE", &format!("'{}' isn't available to a woken worker", request.name)).into());
@@ -1093,6 +1095,18 @@ impl ServerHandler for Adapter {
             }
         }
         Ok(r.into())
+    }
+}
+
+/// The message format for a host, from the name its MCP client reports.
+fn runner_for_client(name: &str) -> Runner {
+    let n = name.to_lowercase();
+    if n.contains("claude") {
+        Runner::Claude
+    } else if n.contains("codex") {
+        Runner::Codex
+    } else {
+        Runner::Generic
     }
 }
 
