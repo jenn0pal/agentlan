@@ -30,6 +30,8 @@ const MAX_PENDING_PER_IP: usize = 8;
 /// Connections from enrolled PCs.
 const MAX_NODES: usize = 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+/// Largest frame from a peer that hasn't proven it's enrolled (hello, enroll: a few hundred bytes).
+const PRE_AUTH_FRAME: usize = 64 * 1024;
 static GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -266,6 +268,7 @@ async fn ask<T>(cmd: &mpsc::UnboundedSender<Cmd>, mk: impl FnOnce(oneshot::Sende
 /// `enrolled` is set once the peer is an enrolled PC, so later failures are logged in full.
 async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending, enrolled: Arc<AtomicBool>) -> Result<()> {
     let (mut rd, mut wr, remote) = agentlan_net::accept_responder(stream, &ctx.private).await?;
+    rd.set_max_frame(PRE_AUTH_FRAME);
     let first = Duration::from_secs(10);
     let hello: NodeToHub = tokio::time::timeout(first, rd.recv()).await??.context("closed before hello")?;
     match hello {
@@ -306,6 +309,7 @@ async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending, enrolled
     // An enrolled PC: move from the pending gate to the enrolled pool.
     drop(pending);
     enrolled.store(true, Ordering::Relaxed);
+    rd.set_max_frame(agentlan_proto::MAX_FRAME);
     let Ok(_slot) = ctx.nodes.clone().try_acquire_owned() else {
         wr.send(&HubToNode::Error { code: "SERVER_FULL".into(), msg: format!("the server already has {MAX_NODES} connections") }).await?;
         return Ok(());

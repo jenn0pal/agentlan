@@ -1164,6 +1164,7 @@ impl NodeState {
     /// Hourly: checkpoint live sessions, expire idle agents, then trim history older than
     /// the history window and mail left behind by removed agents.
     fn housekeeping(&mut self) {
+        crate::trim_logs(&self.home);
         self.touch_live();
         self.flush_seen();
         self.expire_idle(true);

@@ -315,6 +315,11 @@ async fn status(home: &Path, as_json: bool) -> Result<()> {
         Some(l) => server_ok(&h, l, node.as_ref()).await,
         None => false,
     };
+    // With this PC's node stopped the server can't be verified, only seen listening.
+    let listening = match &listen {
+        Some(l) if !serving && node.is_none() => port_open(l).await,
+        _ => serving,
+    };
     let node_version = node.as_ref().and_then(|n| n["version"].as_str().map(String::from));
     let outdated = node_version.as_deref().is_some_and(|v| agentlan_node::version_older(v, VERSION));
     let v = json!({
@@ -324,7 +329,7 @@ async fn status(home: &Path, as_json: bool) -> Result<()> {
         "home": h.display().to_string(),
         "running": st.as_ref().map(|s| s.running),
         "pid": st.as_ref().and_then(|s| s.pid),
-        "server": listen.as_ref().map(|l| json!({"listen": l, "answering": serving})),
+        "server": listen.as_ref().map(|l| json!({"listen": l, "answering": serving, "listening": listening})),
         "node": node.as_ref().map(|n| json!({"version": n["version"], "pid": n["pid"], "withServer": n["withHub"]})),
         "log": def.as_ref().map(|d| log_hint(&d.home)),
         "loginNote": if def.is_some() { os::login_note() } else { None },
@@ -349,7 +354,12 @@ async fn status(home: &Path, as_json: bool) -> Result<()> {
         def.exe.display()
     );
     if let Some(l) = &listen {
-        println!("  server: {l} ({})", if serving { "answering" } else { "not answering" });
+        let state = match (serving, listening) {
+            (true, _) => "answering",
+            (false, true) => "listening; not verified while this PC's node is stopped",
+            (false, false) => "not answering",
+        };
+        println!("  server: {l} ({state})");
     }
     match &node {
         Some(n) => println!("  this PC's node: {} (pid {})", n["version"].as_str().unwrap_or("?"), n["pid"]),
@@ -386,6 +396,11 @@ async fn server_ok(home: &Path, listen: &str, node: Option<&Value>) -> bool {
     if agentlan_node::load_config(home).is_ok() {
         return node.is_some_and(|n| n["hub"] == "ready");
     }
+    port_open(listen).await
+}
+
+/// Something accepts connections on the server's port (not proof it's this server).
+async fn port_open(listen: &str) -> bool {
     tokio::time::timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(loopback(listen))).await.is_ok_and(|r| r.is_ok())
 }
 
