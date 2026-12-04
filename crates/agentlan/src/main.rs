@@ -290,6 +290,12 @@ enum HubCmd {
         #[arg(long)]
         listen: Option<String>,
     },
+    /// Lock a PC out (lost or stolen): its agents are removed and it can't reconnect. To
+    /// let it back, give it a fresh install (a new key) and a new join code.
+    Revoke {
+        /// The PC's name (as in `agentlan machines`) or machine id.
+        pc: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -475,6 +481,13 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                 println!("{}", code.encode());
             }
             HubCmd::Run { listen } => agentlan_hub::run(home, listen).await?,
+            HubCmd::Revoke { pc } => {
+                if agentlan_node::load_config(home).is_ok_and(|c| c.alias == pc || c.machine_id == pc) {
+                    bail!("'{pc}' is this PC, the server itself; revoking it would cut off its own agents");
+                }
+                let (mid, alias) = agentlan_hub::revoke(home, &pc)?;
+                println!("✓ revoked {alias} ({mid}): its agents are removed and it can't reconnect");
+            }
         },
         Cmd::Up { name, listen, advertise, tailscale, alias } => {
             // The background service already runs this server: just print a join code.

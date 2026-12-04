@@ -1702,6 +1702,33 @@ fn self_registered(e: &mut Env, home: &str, alias: &str, names: &[&str]) {
 /// agent expiry. Their PC drops the profile and its unread mail; the server and the other
 /// PC forget them (also in a fresh snapshot). Live agents, profiles made with `agent add`
 /// and a quiet session kept open across a node restart all stay.
+/// `hub revoke`: the running server drops the PC's connection and agents, and the PC can't
+/// come back.
+#[test]
+fn a_revoked_pc_is_cut_off() {
+    let mut e = Env::new();
+    e.network(&[("n1", "pc-one"), ("n2", "pc-two")]);
+    e.run("n1", &["agent", "add", "me", "--role", "dev"]);
+    e.run("n2", &["agent", "add", "peer", "--role", "dev"]);
+    e.start_node("n1");
+    e.start_node("n2");
+    wait_until("both nodes ready", T, || e.status("n1")["hub"] == "ready" && e.status("n2")["hub"] == "ready");
+    let sees_peer = |e: &Env| e.json("n1", &["ls", "--json"])["agents"].as_array().unwrap().iter().any(|a| a["handle"] == "peer@pc-two");
+    wait_until("n1 sees pc-two's agent", T, || sees_peer(&e));
+
+    assert!(!e.cmd("hub", &["hub", "revoke", "pc-nope"]).output().unwrap().status.success(), "unknown PC");
+    e.run("hub", &["hub", "revoke", "pc-two"]);
+
+    wait_until("pc-two's agent is gone for n1", T, || !sees_peer(&e));
+    wait_until("pc-two is cut off", T, || e.status("n2")["hub"] != "ready");
+    // It stays out: give it time to retry.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_ne!(e.status("n2")["hub"], "ready");
+    assert_eq!(e.status("n1")["hub"], "ready");
+    let r = e.json("n1", &["send", "--as", "me", "@peer@pc-two", "still there?", "--json"]);
+    assert_ne!(r["remote"]["status"], "accepted", "{r}");
+}
+
 #[test]
 fn idle_agents_are_removed_everywhere() {
     let mut e = Env::new();

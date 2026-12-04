@@ -13,7 +13,7 @@ use agentlan_net::keys::{self, StaticKey};
 use agentlan_proto::join::JoinCode;
 use agentlan_proto::wire::{HubToNode, NodeToHub};
 use agentlan_proto::{PROTO_VERSION, now};
-use agentlan_store::rusqlite::params;
+use agentlan_store::rusqlite::{OptionalExtension, params};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
@@ -97,6 +97,20 @@ pub fn invite(home: &Path, addrs: Vec<String>, ttl: Duration) -> Result<JoinCode
     agentlan_store::migrate(&db, state::SCHEMA)?;
     db.execute("INSERT INTO invites(token_hash, expires) VALUES(?1,?2)", params![state::token_hash(&token), expires.to_rfc3339()])?;
     Ok(JoinCode { net: hf.net, addrs, hub_key: keys::b32(&key.public), token, expires })
+}
+
+/// Lock a PC out of the network: `pc` is its alias or machine id. A running server picks it
+/// up within a second (closes its connection, forgets its agents); it can't reconnect.
+/// Returns (machine id, alias).
+pub fn revoke(home: &Path, pc: &str) -> Result<(String, String)> {
+    let db = agentlan_store::open(&hub_dir(home).join("hub.db"))?;
+    agentlan_store::migrate(&db, state::SCHEMA)?;
+    let row: Option<(String, String)> = db
+        .query_row("SELECT machine_id, alias FROM machines WHERE alias=?1 OR machine_id=?1", params![pc], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((mid, alias)) = row else { bail!("no PC '{pc}' on this server (see `agentlan machines`)") };
+    db.execute("UPDATE machines SET revoked=1 WHERE machine_id=?1", params![mid])?;
+    Ok((mid, alias))
 }
 
 /// Exclusive advisory lock on `path` (released when the process exits).
