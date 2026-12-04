@@ -2382,9 +2382,13 @@ impl NodeState {
             }
             Err((id, dup)) => (id, serde_json::from_value(dup)?, None),
         };
-        // A retry of a request the server already refused.
-        if let RemoteResult::Rejected { code, msg } = &result.remote {
-            return Err(IpcErr("NOT_DELIVERED", format!("the server refused it ({code}): {msg}")));
+        // A retry of a request that already failed: the server refused it, or nobody matched.
+        match &result.remote {
+            RemoteResult::Rejected { code, msg } => return Err(IpcErr("NOT_DELIVERED", format!("the server refused it ({code}): {msg}"))),
+            RemoteResult::Accepted { count: 0 } if result.local == 0 => {
+                return Err(IpcErr("NOT_DELIVERED", "no agent matched the request (role/project targets need an online agent)".into()));
+            }
+            _ => {}
         }
         // Register the reply-waiter before anything else can run.
         self.waiters.push(Waiter {
@@ -2567,6 +2571,35 @@ mod tests {
         match rx.try_recv().unwrap() {
             IpcOut::Response(r) => assert_eq!((r.id, r.error.unwrap().code.as_str()), (7, "NOT_DELIVERED")),
             other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_retried_request_that_failed_fails_at_once() {
+        let (mut st, home) = test_state("retry");
+        crate::add_agent(&home, "me", "dev", None, "generic", AgentMode::Interactive).unwrap();
+        let _rx = conn(&mut st, 1, 8);
+        for (key, answer) in [
+            ("k_nobody", None),
+            ("k_refused", Some(HubToNode::Rejected { msg_id: String::new(), code: "UNKNOWN_RECIPIENT".into(), msg: "gone".into() })),
+        ] {
+            let draft = SendDraft { id: Some(key.into()), to: Some(Target::Agent { agent: "agt_far".into() }), text: Some("hi".into()), ..Default::default() };
+            let op = || IpcOp::Request { as_agent: Some("me".into()), draft: draft.clone(), timeout_ms: 60_000 };
+            assert!(st.ipc(1, IpcRequest { id: 1, op: op() }).ok().flatten().is_none(), "waits for the reply");
+            let msg_id = st.waiters[0].in_reply_to.clone().unwrap();
+            let frame = match answer {
+                None => HubToNode::Accepted { msg_id: msg_id.clone(), remote: 0, recipients: vec![] },
+                Some(HubToNode::Rejected { code, msg, .. }) => HubToNode::Rejected { msg_id: msg_id.clone(), code, msg },
+                Some(_) => unreachable!(),
+            };
+            st.hub_frame(frame).unwrap();
+            assert!(st.waiters.is_empty(), "{key}: the first call was answered");
+            match st.ipc(1, IpcRequest { id: 2, op: op() }) {
+                Err(IpcErr(code, _)) => assert_eq!(code, "NOT_DELIVERED", "{key}"),
+                Ok(v) => panic!("{key}: the retry waited instead of failing: {v:?}"),
+            }
+            assert!(st.waiters.is_empty());
         }
         let _ = std::fs::remove_dir_all(&home);
     }
