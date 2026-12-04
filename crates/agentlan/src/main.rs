@@ -781,6 +781,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
         }
         Cmd::Request { as_agent, target, text, subject, wait, json } => {
             use agentlan_proto::amf::Pick;
+            let wait = wait.min(300); // the node waits at most 5 minutes for a reply
             let to = match Target::parse(&target).map_err(|e| anyhow!(e))? {
                 Target::Role { role, project, .. } => Target::Role { role, project, pick: Pick::One },
                 Target::Project { project, .. } => Target::Project { project, pick: Pick::One },
@@ -804,7 +805,11 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                 // Index the Value (missing keys are Null), not the Map (missing keys panic).
                 let m = &o["reply"];
                 if m.is_object() {
-                    format!("↩ reply from {}: {}", logcli::clean(m["from"]["handle"].as_str().unwrap_or("?"), false), logcli::clean(m["parts"][0]["text"].as_str().or(m["subject"].as_str()).unwrap_or(""), true))
+                    let text = match m["parts"][0]["text"].as_str() {
+                        Some(t) => logcli::clean(t, true),
+                        None => logcli::clean(m["subject"].as_str().unwrap_or(""), false),
+                    };
+                    format!("↩ reply from {}: {text}", logcli::clean(m["from"]["handle"].as_str().unwrap_or("?"), false))
                 } else {
                     format!("sent {id}; no reply within {wait}s (it will land in the inbox)")
                 }
@@ -819,8 +824,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             print_value(&v, json, |v| {
                 let mut s = String::new();
                 for m in v["messages"].as_array().cloned().unwrap_or_default() {
-                    let amf: Result<agentlan_proto::amf::Amf, _> = serde_json::from_value(m.clone());
-                    let text = logcli::clean(&amf.map(|a| a.render_text()).unwrap_or_default(), true);
+                    let text = peer_text(&m);
                     s.push_str(&format!(
                         "── {} from {} [{}]\n{}\n",
                         logcli::clean(m["id"].as_str().unwrap_or("?"), false),
@@ -897,8 +901,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                         s.push_str(&format!(": {}", logcli::clean(sub, false)));
                     }
                     // The body too: an answer is marked handled once shown, so it won't be in `inbox` later.
-                    let amf: Result<agentlan_proto::amf::Amf, _> = serde_json::from_value(m.clone());
-                    let body = logcli::clean(&amf.map(|a| a.render_text()).unwrap_or_default(), true);
+                    let body = peer_text(m);
                     if !body.trim().is_empty() {
                         s.push_str(&format!("\n{}", body.trim_end()));
                     }
@@ -1092,4 +1095,19 @@ async fn stream(home: &Path, first: Option<IpcOp>, json_out: bool) -> Result<()>
             }
         }
     }
+}
+
+/// A peer's message as terminal text: the body keeps its newlines; the subject and
+/// attachment labels stay on one line each, so they can't fake extra lines.
+fn peer_text(m: &Value) -> String {
+    let Ok(mut a) = serde_json::from_value::<agentlan_proto::amf::Amf>(m.clone()) else {
+        return String::new();
+    };
+    let one_line = |s: &mut Option<String>| *s = s.as_deref().map(|v| logcli::clean(v, false));
+    one_line(&mut a.subject);
+    for p in &mut a.parts {
+        one_line(&mut p.media_type);
+        one_line(&mut p.filename);
+    }
+    logcli::clean(&a.render_text(), true)
 }

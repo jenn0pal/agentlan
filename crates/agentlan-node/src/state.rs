@@ -1305,6 +1305,19 @@ impl NodeState {
         Ok(self.db.query_row("SELECT COUNT(*) FROM inbox WHERE agent_id=?1 AND state='stored'", params![agent], |r| r.get(0))?)
     }
 
+    /// Close a transaction this code began: commit, or roll back. A commit that fails is
+    /// rolled back too, so the connection is never left inside a transaction.
+    fn end_txn(&self, commit: bool) -> Result<()> {
+        if commit && let Err(e) = self.db.execute_batch("COMMIT") {
+            let _ = self.db.execute_batch("ROLLBACK");
+            return Err(e.into());
+        }
+        if !commit {
+            self.db.execute_batch("ROLLBACK")?;
+        }
+        Ok(())
+    }
+
     /// Advance an inbox row's state; remote mail gets a retained receipt in the same transaction.
     fn mark(&mut self, agent: &str, msg_id: &str, state: DeliveryState) -> Result<()> {
         let row: Option<(String, i64)> = self
@@ -1333,7 +1346,7 @@ impl NodeState {
             Ok(())
         })();
         if own {
-            self.db.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+            self.end_txn(r.is_ok())?;
         }
         r?;
         match self.envelope(msg_id) {
@@ -1580,17 +1593,17 @@ impl NodeState {
                     let mut st = self.db.prepare(sql)?;
                     st.query_map(params![p.agent_id, arg, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
                 };
-                let mut msgs = Vec::new();
+                let msgs: Vec<(String, Value)> = rows.into_iter().map(|(mid, env)| Ok((mid, serde_json::from_str(&env)?))).collect::<Result<_>>()?;
                 self.db.execute_batch("BEGIN IMMEDIATE")?;
                 let r = (|| -> Result<()> {
-                    for (mid, env) in rows {
-                        self.mark(&p.agent_id, &mid, DeliveryState::Surfaced)?;
-                        msgs.push(serde_json::from_str::<Value>(&env)?);
+                    for (mid, _) in &msgs {
+                        self.mark(&p.agent_id, mid, DeliveryState::Surfaced)?;
                     }
                     Ok(())
                 })();
-                self.db.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+                self.end_txn(r.is_ok())?;
                 r?;
+                let msgs: Vec<Value> = msgs.into_iter().map(|(_, v)| v).collect();
                 self.pump()?;
                 Ok(Some(json!({"agent": self.handle_of(&p), "messages": msgs, "unread": self.unread_count(&p.agent_id)?})))
             }

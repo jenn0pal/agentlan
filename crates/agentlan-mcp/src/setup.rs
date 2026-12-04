@@ -177,8 +177,11 @@ pub fn write(root: &Path, files: &[String], block: &str) -> Result<Vec<(String, 
         };
         let (next, what) = match &cur {
             None => (block.to_string(), "created"),
-            Some(s) => match s.find(BEGIN).map(|a| (a, s[a..].find(END).map(|z| z + a))) {
-                Some((a, Some(z))) => {
+            // The first complete block: its END, and the BEGIN closest before it (a stray
+            // BEGIN earlier in the file isn't part of it).
+            Some(s) => match s.find(BEGIN).and_then(|a0| s[a0..].find(END).map(|z| a0 + z)) {
+                Some(z) => {
+                    let a = s[..z].rfind(BEGIN).unwrap_or(0);
                     let tail = &s[z + END.len()..];
                     let tail = tail.strip_prefix('\n').unwrap_or(tail);
                     let next = format!("{}{}{}", &s[..a], block, tail);
@@ -199,27 +202,34 @@ pub fn write(root: &Path, files: &[String], block: &str) -> Result<Vec<(String, 
         };
         plan.push((f, path, next, what));
     }
-    let mut out = vec![];
-    for (f, path, next, what) in plan {
-        if what != "unchanged" {
-            // A fresh, exclusive temp file (create_new fails on any existing path,
-            // including a planted symlink), then an atomic rename over the target.
-            use std::io::Write;
-            let tmp = root.join(format!(".{f}.agentlan-{}-{:x}.tmp", std::process::id(), rand_suffix()));
-            let mut fh = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            if let Err(e) = fh.write_all(next.as_bytes()).and_then(|_| fh.sync_all()) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
+    // Stage every changed file first (a fresh, exclusive temp file: create_new fails on any
+    // existing path, including a planted symlink); only then rename them over the targets.
+    let mut staged = vec![];
+    for (f, path, next, _) in plan.iter().filter(|p| p.3 != "unchanged") {
+        use std::io::Write;
+        let tmp = root.join(format!(".{f}.agentlan-{}-{:x}.tmp", std::process::id(), rand_suffix()));
+        let r = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut fh| {
+            staged.push((tmp.clone(), path.clone(), f.as_str()));
+            fh.write_all(next.as_bytes())?;
+            fh.sync_all()
+        });
+        if let Err(e) = r {
+            for (t, ..) in &staged {
+                let _ = std::fs::remove_file(t);
             }
-            drop(fh);
-            if let Err(e) = std::fs::rename(&tmp, &path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
-            }
+            return Err(e.into());
         }
-        out.push((f.clone(), what));
     }
-    Ok(out)
+    for (i, (tmp, path, _)) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, path) {
+            for (t, ..) in &staged[i..] {
+                let _ = std::fs::remove_file(t);
+            }
+            let done: Vec<&str> = staged[..i].iter().map(|s| s.2).collect();
+            bail!("{e} (already updated: {})", if done.is_empty() { "nothing".into() } else { done.join(", ") });
+        }
+    }
+    Ok(plan.into_iter().map(|(f, _, _, what)| (f.clone(), what)).collect())
 }
 
 fn rand_suffix() -> u64 {
@@ -305,6 +315,14 @@ mod tests {
         assert_eq!(write(&d, &files, &block).unwrap()[0].1, "unchanged");
         let s = std::fs::read_to_string(d.join("CLAUDE.md")).unwrap();
         assert_eq!(s.matches(BEGIN).count(), 1);
+    }
+
+    #[test]
+    fn a_stray_begin_before_the_block_keeps_the_text_between() {
+        let d = tmpdir("strayb");
+        std::fs::write(d.join("CLAUDE.md"), format!("about {BEGIN}\nmy notes\n{BEGIN}\nold\n{END}\n")).unwrap();
+        write(&d, &["CLAUDE.md".to_string()], &format!("{BEGIN}\nnew\n{END}\n")).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("CLAUDE.md")).unwrap(), format!("about {BEGIN}\nmy notes\n{BEGIN}\nnew\n{END}\n"));
     }
 
     #[cfg(unix)]
