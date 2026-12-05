@@ -34,8 +34,8 @@ use tracing::{info, warn};
 /// The MCP server name the node gives woken workers (distinct from any `agentlan` server
 /// the user configured, so approvals can name it exactly).
 pub const SERVER: &str = "agentlan_worker";
-/// The tools a woken worker's server offers (see `agentlan mcp --worker`).
-const TOOLS: [&str; 9] = ["whoami", "list_agents", "list_machines", "send", "request", "reply", "inbox", "wait_for_message", "ack"];
+/// The tools a woken worker's server offers (`agentlan mcp --worker` serves only these).
+pub const TOOLS: [&str; 9] = ["whoami", "list_agents", "list_machines", "send", "request", "reply", "inbox", "wait_for_message", "ack"];
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -205,14 +205,9 @@ fn home_dir(env: &std::collections::BTreeMap<String, String>) -> Option<PathBuf>
 }
 
 /// MCP server names in every Codex config layer that applies to `cwd` (user, system,
-/// and project `.codex/config.toml` files from `cwd` up), including profile tables. A
-/// messages-only wake turns them all off.
-pub fn codex_user_mcp_servers(cwd: &Path) -> Vec<String> {
-    codex_user_mcp_servers_with_env(cwd, &Default::default())
-}
-
-/// Like [`codex_user_mcp_servers`], honoring `CODEX_HOME` (and profile home) overrides
-/// configured in a worker's `env`.
+/// and project `.codex/config.toml` files from `cwd` up), including profile tables, honoring
+/// `CODEX_HOME` (and profile home) overrides in a worker's `env`. A messages-only wake
+/// turns them all off.
 pub fn codex_user_mcp_servers_with_env(cwd: &Path, env: &std::collections::BTreeMap<String, String>) -> Vec<String> {
     let mut files = vec![];
     match env_get(env, "CODEX_HOME") {
@@ -712,7 +707,7 @@ mod tests {
         std::fs::create_dir_all(root.join("repo").join(".codex")).unwrap();
         std::fs::write(root.join("repo/.codex/config.toml"), "[mcp_servers.repo_tool] # comment\ncommand = \"x\"\n").unwrap();
         std::fs::write(sub.join(".codex/config.toml"), "mcp_servers = { inline = { command = \"y\" } }\n[profiles.p.mcp_servers.prof]\ncommand = \"z\"\n").unwrap();
-        let names = codex_user_mcp_servers(&sub);
+        let names = codex_user_mcp_servers_with_env(&sub, &Default::default());
         for n in ["repo_tool", "inline", "prof"] {
             assert!(names.contains(&n.to_string()), "{n} missing from {names:?}");
         }

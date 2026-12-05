@@ -781,6 +781,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
         }
         Cmd::Request { as_agent, target, text, subject, wait, json } => {
             use agentlan_proto::amf::Pick;
+            let wait = wait.min(300); // the node waits at most 5 minutes for a reply
             let to = match Target::parse(&target).map_err(|e| anyhow!(e))? {
                 Target::Role { role, project, .. } => Target::Role { role, project, pick: Pick::One },
                 Target::Project { project, .. } => Target::Project { project, pick: Pick::One },
@@ -796,7 +797,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                 ..Default::default()
             };
             // One node operation: send + wait for the actual recipient's reply.
-            let mut out = call(home, IpcOp::Request { as_agent: Some(as_agent.clone()), draft, timeout_ms: wait * 1000 }).await?;
+            let mut out = call(home, IpcOp::Request { as_agent: Some(as_agent.clone()), draft, timeout_ms: wait.saturating_mul(1000) }).await?;
             let id = out["sent"]["id"].as_str().unwrap_or_default().to_string();
             let auto_ack = agentlan_proto::amf::is_answer(&out["reply"], true);
             out["autoAck"] = json!(auto_ack);
@@ -804,7 +805,11 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                 // Index the Value (missing keys are Null), not the Map (missing keys panic).
                 let m = &o["reply"];
                 if m.is_object() {
-                    format!("↩ reply from {}: {}", m["from"]["handle"].as_str().unwrap_or("?"), m["parts"][0]["text"].as_str().or(m["subject"].as_str()).unwrap_or(""))
+                    let text = match m["parts"][0]["text"].as_str() {
+                        Some(t) => logcli::clean(t, true),
+                        None => logcli::clean(m["subject"].as_str().unwrap_or(""), false),
+                    };
+                    format!("↩ reply from {}: {text}", logcli::clean(m["from"]["handle"].as_str().unwrap_or("?"), false))
                 } else {
                     format!("sent {id}; no reply within {wait}s (it will land in the inbox)")
                 }
@@ -819,13 +824,12 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             print_value(&v, json, |v| {
                 let mut s = String::new();
                 for m in v["messages"].as_array().cloned().unwrap_or_default() {
-                    let amf: Result<agentlan_proto::amf::Amf, _> = serde_json::from_value(m.clone());
-                    let text = amf.map(|a| a.render_text()).unwrap_or_default();
+                    let text = peer_text(&m);
                     s.push_str(&format!(
                         "── {} from {} [{}]\n{}\n",
-                        m["id"].as_str().unwrap_or("?"),
-                        m["from"]["handle"].as_str().unwrap_or("?"),
-                        m["intent"].as_str().unwrap_or("?"),
+                        logcli::clean(m["id"].as_str().unwrap_or("?"), false),
+                        logcli::clean(m["from"]["handle"].as_str().unwrap_or("?"), false),
+                        logcli::clean(m["intent"].as_str().unwrap_or("?"), false),
                         text.trim_end()
                     ));
                 }
@@ -886,19 +890,18 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             println!("{}", if v["resumed"] == true { format!("✓ resumed {}", v["key"].as_str().unwrap_or(&thread_id)) } else { format!("{thread_id} was not paused") });
         }
         Cmd::Wait { as_agent, timeout, json } => {
-            let mut v = call(home, IpcOp::Wait { agent: Some(as_agent.clone()), timeout_ms: timeout * 1000, in_reply_to: None }).await?;
+            let mut v = call(home, IpcOp::Wait { agent: Some(as_agent.clone()), timeout_ms: timeout.saturating_mul(1000), in_reply_to: None }).await?;
             let auto_ack = agentlan_proto::amf::is_answer(&v["message"], false);
             v["autoAck"] = json!(auto_ack);
             print_value(&v, json, |v| {
                 let m = &v["message"]; // Value indexing: a missing subject is Null, not a panic
                 if m.is_object() {
-                    let mut s = format!("{} from {} [{}]", m["id"].as_str().unwrap_or("?"), m["from"]["handle"].as_str().unwrap_or("?"), m["intent"].as_str().unwrap_or("?"));
+                    let mut s = format!("{} from {} [{}]", logcli::clean(m["id"].as_str().unwrap_or("?"), false), logcli::clean(m["from"]["handle"].as_str().unwrap_or("?"), false), logcli::clean(m["intent"].as_str().unwrap_or("?"), false));
                     if let Some(sub) = m["subject"].as_str() {
-                        s.push_str(&format!(": {sub}"));
+                        s.push_str(&format!(": {}", logcli::clean(sub, false)));
                     }
                     // The body too: an answer is marked handled once shown, so it won't be in `inbox` later.
-                    let amf: Result<agentlan_proto::amf::Amf, _> = serde_json::from_value(m.clone());
-                    let body = amf.map(|a| a.render_text()).unwrap_or_default();
+                    let body = peer_text(m);
                     if !body.trim().is_empty() {
                         s.push_str(&format!("\n{}", body.trim_end()));
                     }
@@ -1080,9 +1083,9 @@ async fn stream(home: &Path, first: Option<IpcOp>, json_out: bool) -> Result<()>
                             println!("{}", serde_json::to_string(&p)?);
                         } else {
                             match p.event.as_str() {
-                                "message" => println!("✉ {} → {}: {}", p.data["message"]["from"]["handle"].as_str().unwrap_or("?"), p.data["recipientHandle"].as_str().unwrap_or("?"), p.data["message"]["subject"].as_str().or(p.data["message"]["parts"][0]["text"].as_str()).unwrap_or("")),
-                                "roster" => println!("◆ {} {}", p.data["kind"].as_str().unwrap_or("?"), p.data["agent"]["handle"].as_str().or(p.data["machine"]["alias"].as_str()).unwrap_or("")),
-                                other => println!("· {other} {}", p.data),
+                                "message" => println!("✉ {} → {}: {}", logcli::clean(p.data["message"]["from"]["handle"].as_str().unwrap_or("?"), false), logcli::clean(p.data["recipientHandle"].as_str().unwrap_or("?"), false), logcli::clean(p.data["message"]["subject"].as_str().or(p.data["message"]["parts"][0]["text"].as_str()).unwrap_or(""), false)),
+                                "roster" => println!("◆ {} {}", logcli::clean(p.data["kind"].as_str().unwrap_or("?"), false), logcli::clean(p.data["agent"]["handle"].as_str().or(p.data["machine"]["alias"].as_str()).unwrap_or(""), false)),
+                                other => println!("· {} {}", logcli::clean(other, false), logcli::clean(&p.data.to_string(), false)),
                             }
                         }
                     }
@@ -1092,4 +1095,19 @@ async fn stream(home: &Path, first: Option<IpcOp>, json_out: bool) -> Result<()>
             }
         }
     }
+}
+
+/// A peer's message as terminal text: the body keeps its newlines; the subject and
+/// attachment labels stay on one line each, so they can't fake extra lines.
+fn peer_text(m: &Value) -> String {
+    let Ok(mut a) = serde_json::from_value::<agentlan_proto::amf::Amf>(m.clone()) else {
+        return String::new();
+    };
+    let one_line = |s: &mut Option<String>| *s = s.as_deref().map(|v| logcli::clean(v, false));
+    one_line(&mut a.subject);
+    for p in &mut a.parts {
+        one_line(&mut p.media_type);
+        one_line(&mut p.filename);
+    }
+    logcli::clean(&a.render_text(), true)
 }

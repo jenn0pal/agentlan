@@ -28,19 +28,22 @@ pub fn parse_since(s: &str) -> Result<String> {
     }
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: i64 = n.parse().map_err(|_| anyhow::anyhow!("--since: use 30s, 15m, 2h, 3d or an RFC 3339 time"))?;
-    let secs = match unit {
-        "s" => n,
-        "m" | "" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86400,
+    let mult = match unit {
+        "s" => 1,
+        "m" | "" => 60,
+        "h" => 3600,
+        "d" => 86400,
         _ => bail!("--since: use 30s, 15m, 2h, 3d or an RFC 3339 time"),
     };
-    Ok((chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339())
+    let too_far = || anyhow::anyhow!("--since is too far back");
+    let delta = n.checked_mul(mult).and_then(chrono::TimeDelta::try_seconds).ok_or_else(too_far)?;
+    let t = chrono::Utc::now().checked_sub_signed(delta).ok_or_else(too_far)?;
+    Ok(t.to_rfc3339())
 }
 
 /// Peer-written text made safe for a terminal: no control characters (escape sequences,
 /// carriage returns) and no bidirectional overrides. `multiline` keeps newlines.
-pub fn clean(s: &str, multiline: bool) -> String {
+pub(crate) fn clean(s: &str, multiline: bool) -> String {
     s.chars()
         .filter_map(|c| match c {
             '\n' if multiline => Some('\n'),
@@ -254,6 +257,13 @@ pub async fn run(home: &Path, a: LogArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_since_is_an_error_not_a_panic() {
+        assert!(parse_since("99999999999999d").is_err());
+        assert!(parse_since("9223372036854775807s").is_err());
+        assert!(parse_since("2h").is_ok());
+    }
 
     #[test]
     fn peer_text_cant_drive_the_terminal() {

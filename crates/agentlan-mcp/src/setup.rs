@@ -158,7 +158,9 @@ pub fn check_no_secrets(fields: &[&str]) -> Result<()> {
 /// Insert or replace the AgentLAN block in each file. Returns (file, outcome).
 pub fn write(root: &Path, files: &[String], block: &str) -> Result<Vec<(String, &'static str)>> {
     check_no_secrets(&[block])?;
-    let mut out = vec![];
+    // Pass 1 validates every target and computes its content; pass 2 writes, so a bad
+    // later file can't leave earlier ones already rewritten.
+    let mut plan = vec![];
     for f in files {
         if !FILES.contains(&f.as_str()) {
             bail!("setup only writes {} (got '{f}')", FILES.join(" or "));
@@ -175,8 +177,11 @@ pub fn write(root: &Path, files: &[String], block: &str) -> Result<Vec<(String, 
         };
         let (next, what) = match &cur {
             None => (block.to_string(), "created"),
-            Some(s) => match (s.find(BEGIN), s.find(END)) {
-                (Some(a), Some(z)) if z > a => {
+            // The first complete block: its END, and the BEGIN closest before it (a stray
+            // BEGIN earlier in the file isn't part of it).
+            Some(s) => match s.find(BEGIN).and_then(|a0| s[a0..].find(END).map(|z| a0 + z)) {
+                Some(z) => {
+                    let a = s[..z].rfind(BEGIN).unwrap_or(0);
                     let tail = &s[z + END.len()..];
                     let tail = tail.strip_prefix('\n').unwrap_or(tail);
                     let next = format!("{}{}{}", &s[..a], block, tail);
@@ -195,25 +200,36 @@ pub fn write(root: &Path, files: &[String], block: &str) -> Result<Vec<(String, 
                 }
             },
         };
-        if what != "unchanged" {
-            // A fresh, exclusive temp file (create_new fails on any existing path,
-            // including a planted symlink), then an atomic rename over the target.
-            use std::io::Write;
-            let tmp = root.join(format!(".{f}.agentlan-{}-{:x}.tmp", std::process::id(), rand_suffix()));
-            let mut fh = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            if let Err(e) = fh.write_all(next.as_bytes()).and_then(|_| fh.sync_all()) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
-            }
-            drop(fh);
-            if let Err(e) = std::fs::rename(&tmp, &path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e.into());
-            }
-        }
-        out.push((f.clone(), what));
+        plan.push((f, path, next, what));
     }
-    Ok(out)
+    // Stage every changed file first (a fresh, exclusive temp file: create_new fails on any
+    // existing path, including a planted symlink); only then rename them over the targets.
+    let mut staged = vec![];
+    for (f, path, next, _) in plan.iter().filter(|p| p.3 != "unchanged") {
+        use std::io::Write;
+        let tmp = root.join(format!(".{f}.agentlan-{}-{:x}.tmp", std::process::id(), rand_suffix()));
+        let r = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut fh| {
+            staged.push((tmp.clone(), path.clone(), f.as_str()));
+            fh.write_all(next.as_bytes())?;
+            fh.sync_all()
+        });
+        if let Err(e) = r {
+            for (t, ..) in &staged {
+                let _ = std::fs::remove_file(t);
+            }
+            return Err(e.into());
+        }
+    }
+    for (i, (tmp, path, _)) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, path) {
+            for (t, ..) in &staged[i..] {
+                let _ = std::fs::remove_file(t);
+            }
+            let done: Vec<&str> = staged[..i].iter().map(|s| s.2).collect();
+            bail!("{e} (already updated: {})", if done.is_empty() { "nothing".into() } else { done.join(", ") });
+        }
+    }
+    Ok(plan.into_iter().map(|(f, _, _, what)| (f.clone(), what)).collect())
 }
 
 fn rand_suffix() -> u64 {
@@ -280,5 +296,43 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tmpdir(n: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("agl-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn end_marker_before_begin_does_not_append_again() {
+        let d = tmpdir("endfirst");
+        std::fs::write(d.join("CLAUDE.md"), format!("note: {END}\n")).unwrap();
+        let files = vec!["CLAUDE.md".to_string()];
+        let block = format!("{BEGIN}\nx\n{END}\n");
+        write(&d, &files, &block).unwrap();
+        assert_eq!(write(&d, &files, &block).unwrap()[0].1, "unchanged");
+        let s = std::fs::read_to_string(d.join("CLAUDE.md")).unwrap();
+        assert_eq!(s.matches(BEGIN).count(), 1);
+    }
+
+    #[test]
+    fn a_stray_begin_before_the_block_keeps_the_text_between() {
+        let d = tmpdir("strayb");
+        std::fs::write(d.join("CLAUDE.md"), format!("about {BEGIN}\nmy notes\n{BEGIN}\nold\n{END}\n")).unwrap();
+        write(&d, &["CLAUDE.md".to_string()], &format!("{BEGIN}\nnew\n{END}\n")).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("CLAUDE.md")).unwrap(), format!("about {BEGIN}\nmy notes\n{BEGIN}\nnew\n{END}\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bad_later_file_leaves_earlier_untouched() {
+        let d = tmpdir("atomic");
+        std::fs::write(d.join("elsewhere"), "x").unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("AGENTS.md")).unwrap();
+        let files = vec!["CLAUDE.md".to_string(), "AGENTS.md".to_string()];
+        assert!(write(&d, &files, &format!("{BEGIN}\nx\n{END}\n")).is_err());
+        assert!(!d.join("CLAUDE.md").exists());
     }
 }

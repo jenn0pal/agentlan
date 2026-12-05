@@ -94,11 +94,26 @@ pub fn update_profiles<T>(home: &Path, f: impl FnOnce(&mut ProfilesFile) -> Resu
     lock.lock()?;
     let mut pf = load_profiles(home)?;
     let out = f(&mut pf)?;
-    let path = profiles_path(home);
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&pf)?)?;
-    std::fs::rename(&tmp, &path)?;
+    replace_durably(&profiles_path(home), serde_json::to_string_pretty(&pf)?.as_bytes())?;
     Ok(out)
+}
+
+/// Replace a file so a crash or power cut leaves the old or the new one, never an empty
+/// file: the node won't start on a broken profiles.json.
+fn replace_durably(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    // The rename is only on disk once the directory is (Windows can't sync a directory).
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Register a new agent profile on this PC (works offline). The permanent id is
@@ -156,10 +171,7 @@ pub fn update_wake<T>(home: &Path, f: impl FnOnce(&mut WakeFile) -> Result<T>) -
     lock.lock()?;
     let mut wf = load_wake(home)?;
     let out = f(&mut wf)?;
-    let path = wake_path(home);
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&wf)?)?;
-    std::fs::rename(&tmp, &path)?;
+    replace_durably(&wake_path(home), serde_json::to_string_pretty(&wf)?.as_bytes())?;
     Ok(out)
 }
 

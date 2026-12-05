@@ -1305,6 +1305,19 @@ impl NodeState {
         Ok(self.db.query_row("SELECT COUNT(*) FROM inbox WHERE agent_id=?1 AND state='stored'", params![agent], |r| r.get(0))?)
     }
 
+    /// Close a transaction this code began: commit, or roll back. A commit that fails is
+    /// rolled back too, so the connection is never left inside a transaction.
+    fn end_txn(&self, commit: bool) -> Result<()> {
+        if commit && let Err(e) = self.db.execute_batch("COMMIT") {
+            let _ = self.db.execute_batch("ROLLBACK");
+            return Err(e.into());
+        }
+        if !commit {
+            self.db.execute_batch("ROLLBACK")?;
+        }
+        Ok(())
+    }
+
     /// Advance an inbox row's state; remote mail gets a retained receipt in the same transaction.
     fn mark(&mut self, agent: &str, msg_id: &str, state: DeliveryState) -> Result<()> {
         let row: Option<(String, i64)> = self
@@ -1317,15 +1330,25 @@ impl NodeState {
         if rank(ds(state)) <= rank(&cur) {
             return Ok(());
         }
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute("UPDATE inbox SET state=?1 WHERE agent_id=?2 AND msg_id=?3", params![ds(state), agent, msg_id])?;
-        if remote != 0 {
-            tx.execute(
-                "INSERT INTO outbox(kind, msg_id, body) VALUES('receipt', ?1, ?2)",
-                params![msg_id, json!({"recipient": agent, "state": state}).to_string()],
-            )?;
+        // Inside a caller's transaction (inbox marking many rows), join it: one disk sync, not one per row.
+        let own = self.db.is_autocommit();
+        if own {
+            self.db.execute_batch("BEGIN IMMEDIATE")?;
         }
-        tx.commit()?;
+        let r = (|| -> Result<()> {
+            self.db.execute("UPDATE inbox SET state=?1 WHERE agent_id=?2 AND msg_id=?3", params![ds(state), agent, msg_id])?;
+            if remote != 0 {
+                self.db.execute(
+                    "INSERT INTO outbox(kind, msg_id, body) VALUES('receipt', ?1, ?2)",
+                    params![msg_id, json!({"recipient": agent, "state": state}).to_string()],
+                )?;
+            }
+            Ok(())
+        })();
+        if own {
+            self.end_txn(r.is_ok())?;
+        }
+        r?;
         match self.envelope(msg_id) {
             Some(env) => self.activity("state", Some(agent), Some(&env), json!({"state": ds(state)})),
             None => self.activity("state", Some(agent), None, json!({"state": ds(state), "msgId": msg_id})),
@@ -1570,11 +1593,17 @@ impl NodeState {
                     let mut st = self.db.prepare(sql)?;
                     st.query_map(params![p.agent_id, arg, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
                 };
-                let mut msgs = Vec::new();
-                for (mid, env) in rows {
-                    self.mark(&p.agent_id, &mid, DeliveryState::Surfaced)?;
-                    msgs.push(serde_json::from_str::<Value>(&env)?);
-                }
+                let msgs: Vec<(String, Value)> = rows.into_iter().map(|(mid, env)| Ok((mid, serde_json::from_str(&env)?))).collect::<Result<_>>()?;
+                self.db.execute_batch("BEGIN IMMEDIATE")?;
+                let r = (|| -> Result<()> {
+                    for (mid, _) in &msgs {
+                        self.mark(&p.agent_id, mid, DeliveryState::Surfaced)?;
+                    }
+                    Ok(())
+                })();
+                self.end_txn(r.is_ok())?;
+                r?;
+                let msgs: Vec<Value> = msgs.into_iter().map(|(_, v)| v).collect();
                 self.pump()?;
                 Ok(Some(json!({"agent": self.handle_of(&p), "messages": msgs, "unread": self.unread_count(&p.agent_id)?})))
             }
