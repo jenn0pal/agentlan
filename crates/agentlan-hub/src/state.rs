@@ -166,6 +166,12 @@ impl Hub {
                         let _ = k.send(());
                     }
                 }
+                // Revoked between its lookup and now: never registered.
+                let revoked = self.db.query_row("SELECT revoked FROM machines WHERE machine_id=?1", params![machine_id], |r| r.get::<_, i64>(0)).unwrap_or(0) != 0;
+                if revoked {
+                    let _ = kill.send(());
+                    return;
+                }
                 self.conns.insert(machine_id, Conn { cgen, tx, kill: Some(kill), ready: false, inflight: HashSet::new() });
             }
             Cmd::Disconnected { machine_id, cgen } => {
@@ -191,6 +197,15 @@ impl Hub {
             }
             Cmd::Tick => {
                 let now_i = Instant::now();
+                // `agentlan hub revoke` writes the database directly, maybe while this runs.
+                if let Ok(gone) = self.in_txn(|h| h.sweep_revoked()) {
+                    for mid in gone {
+                        self.deadlines.remove(&mid);
+                        if let Some(k) = self.conns.remove(&mid).and_then(|mut c| c.kill.take()) {
+                            let _ = k.send(());
+                        }
+                    }
+                }
                 if now_i >= self.housekeeping_at {
                     self.housekeeping_at = now_i + agentlan_proto::housekeeping_every();
                     let _ = self.in_txn(|h| h.housekeeping(now()));
@@ -413,7 +428,7 @@ impl Hub {
     fn machine_records(&self, one: Option<&str>) -> Result<Vec<MachineRecord>> {
         let sql = "SELECT m.machine_id, m.alias, m.reported, m.labels, m.pubkey, m.state, m.enrolled_at, m.last_seen,
                     (SELECT COUNT(*) FROM agents a WHERE a.machine_id=m.machine_id AND a.state='online')
-                   FROM machines m WHERE (?1 IS NULL OR m.machine_id=?1) AND m.revoked=0 ORDER BY m.rowid";
+                   FROM machines m WHERE (?1 IS NULL AND m.revoked=0 OR m.machine_id=?1) ORDER BY m.rowid";
         let mut st = self.db.prepare(sql)?;
         let rows = st
             .query_map(params![one], |r| {
@@ -496,6 +511,26 @@ impl Hub {
         self.db.execute("DELETE FROM journal WHERE json_extract(body, '$.createdAt') < ?1", params![keep])?;
         self.db.execute("DELETE FROM invites WHERE used_by IS NULL AND expires < ?1", params![at])?;
         Ok(())
+    }
+
+    /// PCs newly revoked: forget their agents (so nothing routes to or from them), tell the
+    /// other PCs they're gone, and return them so their connections are closed. They can't
+    /// reconnect: the hub checks `revoked` before accepting a PC.
+    fn sweep_revoked(&mut self) -> Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT machine_id FROM machines WHERE revoked=1 AND state != 'revoked'")?;
+        let mids: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        drop(st);
+        for mid in &mids {
+            warn!("hub: {mid} was revoked; removing its agents and closing its connection");
+            for a in self.agent_records("WHERE a.machine_id=?1", Some(mid))? {
+                self.remove_agent(a)?;
+            }
+            self.db.execute("UPDATE machines SET state='lost' WHERE machine_id=?1", params![mid])?;
+            let m = self.machine_records(Some(mid))?.into_iter().next();
+            self.emit(EventKind::MachineLost, None, m)?;
+            self.db.execute("UPDATE machines SET state='revoked' WHERE machine_id=?1", params![mid])?;
+        }
+        Ok(mids)
     }
 
     fn expire_leases(&mut self, expired: &[String]) -> Result<()> {

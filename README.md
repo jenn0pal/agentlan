@@ -202,6 +202,7 @@ The server then runs in the background as a login item for your user, with no ad
 # server PC
 agentlan hub init --name home-lab && agentlan hub run    # server only
 agentlan hub invite [--tailscale | --addr HOST:PORT]     # one-time join code per PC (15 min)
+agentlan hub revoke <pc>                                 # lock out a lost or stolen PC for good
 # each PC
 agentlan join AGENTLAN1-… && agentlan node run           # node only
 ```

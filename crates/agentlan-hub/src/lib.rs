@@ -13,7 +13,7 @@ use agentlan_net::keys::{self, StaticKey};
 use agentlan_proto::join::JoinCode;
 use agentlan_proto::wire::{HubToNode, NodeToHub};
 use agentlan_proto::{PROTO_VERSION, now};
-use agentlan_store::rusqlite::params;
+use agentlan_store::rusqlite::{OptionalExtension, params};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,6 +30,8 @@ const MAX_PENDING_PER_IP: usize = 8;
 /// Connections from enrolled PCs.
 const MAX_NODES: usize = 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+/// Largest frame from a peer that hasn't proven it's enrolled (hello, enroll: a few hundred bytes).
+const PRE_AUTH_FRAME: usize = 64 * 1024;
 static GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -95,6 +97,26 @@ pub fn invite(home: &Path, addrs: Vec<String>, ttl: Duration) -> Result<JoinCode
     agentlan_store::migrate(&db, state::SCHEMA)?;
     db.execute("INSERT INTO invites(token_hash, expires) VALUES(?1,?2)", params![state::token_hash(&token), expires.to_rfc3339()])?;
     Ok(JoinCode { net: hf.net, addrs, hub_key: keys::b32(&key.public), token, expires })
+}
+
+/// Lock a PC out of the network: `pc` is its alias or machine id. A running server picks it
+/// up within a second (closes its connection, forgets its agents); it can't reconnect.
+/// Returns (machine id, alias).
+pub fn revoke(home: &Path, pc: &str) -> Result<(String, String)> {
+    let db = agentlan_store::open(&hub_dir(home).join("hub.db"))?;
+    agentlan_store::migrate(&db, state::SCHEMA)?;
+    let row: Option<(String, String)> = db
+        .query_row("SELECT machine_id, alias FROM machines WHERE alias=?1 OR machine_id=?1", params![pc], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((mid, alias)) = row else { bail!("no PC '{pc}' on this server (see `agentlan machines`)") };
+    db.execute("UPDATE machines SET revoked=1 WHERE machine_id=?1", params![mid])?;
+    Ok((mid, alias))
+}
+
+/// Has the running server carried out a revoke (agents removed, connection closed)?
+pub fn revoke_applied(home: &Path, machine_id: &str) -> Result<bool> {
+    let db = agentlan_store::open(&hub_dir(home).join("hub.db"))?;
+    Ok(db.query_row("SELECT state FROM machines WHERE machine_id=?1", params![machine_id], |r| r.get::<_, String>(0))? == "revoked")
 }
 
 /// Exclusive advisory lock on `path` (released when the process exits).
@@ -266,6 +288,7 @@ async fn ask<T>(cmd: &mpsc::UnboundedSender<Cmd>, mk: impl FnOnce(oneshot::Sende
 /// `enrolled` is set once the peer is an enrolled PC, so later failures are logged in full.
 async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending, enrolled: Arc<AtomicBool>) -> Result<()> {
     let (mut rd, mut wr, remote) = agentlan_net::accept_responder(stream, &ctx.private).await?;
+    rd.set_max_frame(PRE_AUTH_FRAME);
     let first = Duration::from_secs(10);
     let hello: NodeToHub = tokio::time::timeout(first, rd.recv()).await??.context("closed before hello")?;
     match hello {
@@ -306,6 +329,7 @@ async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending, enrolled
     // An enrolled PC: move from the pending gate to the enrolled pool.
     drop(pending);
     enrolled.store(true, Ordering::Relaxed);
+    rd.set_max_frame(agentlan_proto::MAX_FRAME);
     let Ok(_slot) = ctx.nodes.clone().try_acquire_owned() else {
         wr.send(&HubToNode::Error { code: "SERVER_FULL".into(), msg: format!("the server already has {MAX_NODES} connections") }).await?;
         return Ok(());

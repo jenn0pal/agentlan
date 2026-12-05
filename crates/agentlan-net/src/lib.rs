@@ -111,7 +111,7 @@ fn split(stream: TcpStream, ts: StatelessTransportState) -> (FrameReader, FrameW
     let ts = Arc::new(ts);
     let (rd, wr) = stream.into_split();
     (
-        FrameReader { rd, ts: ts.clone(), nonce: 0, plain: Vec::new(), cipher: vec![0u8; NOISE_MAX] },
+        FrameReader { rd, ts: ts.clone(), nonce: 0, plain: Vec::new(), cipher: vec![0u8; NOISE_MAX], max: MAX_FRAME },
         FrameWriter { wr, ts, nonce: 0, cipher: vec![0u8; NOISE_MAX] },
     )
 }
@@ -159,9 +159,16 @@ pub struct FrameReader {
     nonce: u64,
     plain: Vec<u8>,
     cipher: Vec<u8>,
+    max: usize,
 }
 
 impl FrameReader {
+    /// Largest frame accepted from now on (default `MAX_FRAME`). The server sets a small one
+    /// until a peer has proven it's an enrolled PC, so strangers can't make it buffer 1 MiB.
+    pub fn set_max_frame(&mut self, max: usize) {
+        self.max = max.min(MAX_FRAME);
+    }
+
     /// Read and decrypt one Noise message into the plaintext buffer.
     /// Returns false on a clean EOF at a message boundary.
     async fn fill(&mut self) -> Result<bool> {
@@ -195,8 +202,8 @@ impl FrameReader {
             }
         }
         let len = u32::from_be_bytes(self.plain[..4].try_into().unwrap()) as usize;
-        if len > MAX_FRAME {
-            bail!("frame of {len} bytes exceeds MAX_FRAME");
+        if len > self.max {
+            bail!("frame of {len} bytes exceeds the {} byte limit", self.max);
         }
         while self.plain.len() < 4 + len {
             if !self.fill().await? {
@@ -242,6 +249,28 @@ mod tests {
         w.send_bytes(&big).await.unwrap();
         assert_eq!(r.recv_bytes().await.unwrap().unwrap(), big);
         assert_eq!(srv.await.unwrap(), node.public);
+    }
+
+    #[tokio::test]
+    async fn a_lowered_frame_limit_refuses_big_frames() {
+        let hub = keys::StaticKey::generate();
+        let node = keys::StaticKey::generate();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let hub_priv = hub.private.clone();
+        let srv = tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            let (mut r, _w, _) = accept_responder(s, &hub_priv).await.unwrap();
+            r.set_max_frame(1024);
+            (r.recv_bytes().await.unwrap().unwrap().len(), r.recv_bytes().await.err().map(|e| e.to_string()))
+        });
+        let s = TcpStream::connect(addr).await.unwrap();
+        let (_r, mut w, _) = connect_initiator(s, &node.private, Some(&hub.public)).await.unwrap();
+        w.send_bytes(&[1u8; 1000]).await.unwrap();
+        w.send_bytes(&[2u8; 2000]).await.unwrap();
+        let (first, err) = srv.await.unwrap();
+        assert_eq!(first, 1000);
+        assert!(err.unwrap().contains("exceeds the 1024 byte limit"));
     }
 
     #[tokio::test]
