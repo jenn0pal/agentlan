@@ -150,7 +150,7 @@ Prebuilt binaries cover macOS (Apple Silicon and Intel), Linux (x64 and ARM64; s
 - **Agent sessions** keep their old MCP server until you restart them.
 
 **Options:**
-- **Pin a version:** `AGENTLAN_VERSION=v0.2.0`. Without it you get the newest stable release; pin a tag such as `v0.3.0-beta.1` to try a beta.
+- **Pin a version:** `AGENTLAN_VERSION=v0.3.0`. Without it you get the newest stable release; pin a tag such as `v0.3.0-beta.1` to try a beta.
 - **Choose where it goes:** `AGENTLAN_INSTALL_DIR=…`
 - **Build from source instead:** `AGENTLAN_FROM_SOURCE=1` (both installers; needs Rust)
 
