@@ -492,9 +492,9 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 if agentlan_hub::revoke_applied(home, &mid)? {
-                    println!("✓ revoked {alias} ({mid}): its connection is closed, its agents are removed, and it can't reconnect");
+                    println!("✓ revoked {alias} ({mid}): its agents are removed, its connection is being closed, and it can't reconnect");
                 } else {
-                    println!("✓ revoked {alias} ({mid}): it can't connect again; its agents are removed when the server next runs");
+                    println!("✓ revoked {alias} ({mid}): recorded, so it can't connect again; the server removes its agents and drops its connection as soon as it's running");
                 }
             }
         },

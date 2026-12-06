@@ -1736,7 +1736,7 @@ fn a_revoked_pc_is_cut_off() {
 
     assert!(!e.cmd("hub", &["hub", "revoke", "pc-nope"]).output().unwrap().status.success(), "unknown PC");
     let out = String::from_utf8(e.run("hub", &["hub", "revoke", "pc-two"]).stdout).unwrap();
-    assert!(out.contains("its connection is closed"), "the running server carried it out: {out}");
+    assert!(out.contains("its agents are removed"), "the running server carried it out: {out}");
 
     wait_until("pc-two's agent is gone for n1", T, || !sees_peer(&e));
     wait_until("pc-two is cut off", T, || e.status("n2")["hub"] != "ready");
