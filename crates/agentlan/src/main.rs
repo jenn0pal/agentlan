@@ -422,7 +422,7 @@ enum AgentCmd {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    /// Let agents expire again after 7 days without a session.
+    /// Let agents expire again, like ones that registered themselves.
     Unpin {
         #[arg(required = true)]
         names: Vec<String>,
@@ -727,7 +727,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             }
             AgentCmd::Unpin { names } => {
                 agentlan_node::set_pinned(home, &names, false)?;
-                println!("✓ unpinned {}: removed after 7 days without a session", names.join(", "));
+                println!("✓ unpinned {}: it can expire again, like agents that registered themselves", names.join(", "));
             }
             AgentCmd::Prune { days, dry_run, json } => {
                 if days.is_some_and(|d| !d.is_finite() || d < 0.0) {
