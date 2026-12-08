@@ -1,6 +1,6 @@
 [package]
 name = "agentlan-proto"
-version = "0.3.1"
+version.workspace = true
 edition = "2024"
 
 [dependencies]

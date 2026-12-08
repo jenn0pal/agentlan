@@ -37,7 +37,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          f=crates/agentlan/Cargo.toml
+          f=Cargo.toml  # [workspace.package] version; every crate inherits it
           v=$(sed -n 's/^version *= *"\(.*\)".*/\1/p' "$f" | head -n1)
           [ "$v" = "${GITHUB_REF_NAME#v}" ] || { echo "::error::tag $GITHUB_REF_NAME, but $f says version $v"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
