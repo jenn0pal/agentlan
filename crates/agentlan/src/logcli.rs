@@ -1,7 +1,7 @@
 //! `agentlan log`: one timeline of what happened on this PC (or, on the server PC with
 //! `--network`, between PCs).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -97,11 +97,22 @@ fn subject(b: &Value) -> String {
     b["subject"].as_str().map(|x| format!("  \"{}\"", clean(x, false))).unwrap_or_default()
 }
 
-/// One row as a line (or a few, with the message text).
-pub fn render(r: &ActivityRow) -> String {
+/// The project of the agent a row is about, padded to `width` (empty when no agent on
+/// this network has a project). shortcut: an agent removed since has no label.
+fn project_tag(r: &ActivityRow, projects: &HashMap<String, String>, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let id = r.agent.as_deref().or(r.body["agentId"].as_str()).or(r.body["agent"]["agentId"].as_str());
+    let p = id.and_then(|id| projects.get(id)).map(|p| format!("[{}]", clean(p, false))).unwrap_or_default();
+    format!("{p:<width$}", width = width + 2)
+}
+
+/// One row as a line (or a few, with the message text); `tag` goes after the time.
+pub fn render(r: &ActivityRow, tag: &str) -> String {
     let b = &r.body;
     let who = clean(b["handle"].as_str().or(r.agent.as_deref()).unwrap_or("?"), false);
-    let t = time(&r.ts);
+    let t = if tag.is_empty() { time(&r.ts) } else { format!("{}  {tag}", time(&r.ts)) };
     let line = match r.kind.as_str() {
         "sent" | "message" => {
             let local: Vec<String> =
@@ -205,11 +216,25 @@ pub async fn run(home: &Path, a: LogArgs) -> Result<()> {
         ..Default::default()
     };
     let read = |f: &LogFilter| if a.network { activity::read_network(home, f) } else { activity::read_local(home, f) };
+    // Which network and PC this is, and each agent's project, so lines can be told apart.
+    let (scope, projects): (Option<String>, HashMap<String, String>) = if a.network {
+        (agentlan_hub::load(home).ok().map(|h| format!("network {} · the server's view of every PC", h.net)), activity::network_projects(home).unwrap_or_default())
+    } else {
+        let profiles = agentlan_node::load_profiles(home).map(|pf| pf.agents).unwrap_or_default();
+        (
+            agentlan_node::load_config(home).ok().map(|c| format!("network {} · this PC {}", c.net, c.alias)),
+            profiles.into_iter().filter_map(|p| Some((p.agent_id, p.project?))).collect(),
+        )
+    };
+    let width = projects.values().map(|p| p.chars().count()).max().unwrap_or(0).min(12);
+    if !a.json && let Some(s) = &scope {
+        println!("── {s} ──");
+    }
     let print = |r: &ActivityRow| {
         if a.json {
             println!("{}", serde_json::to_string(r).unwrap_or_default());
         } else {
-            println!("{}", render(r));
+            println!("{}", render(r, &project_tag(r, &projects, width)));
         }
     };
     let page = read(&f)?;
@@ -282,10 +307,31 @@ mod tests {
             body: serde_json::json!({"from": "lead@pc\u{1b}[31m", "to": {"kind": "handle", "handle": "codex@pc"}, "intent": "request", "subject": "hi\nthere\u{1b}[0m"}),
             text: Some("line1\n\u{1b}[2Jline2".into()),
         };
-        let out = render(&row);
+        let out = render(&row, "");
         assert!(!out.contains('\u{1b}'), "{out:?}");
         assert!(out.contains("lead@pc[31m → codex@pc  request  \"hi there[0m\""), "{out}");
         assert!(out.contains("\n          line1\n          [2Jline2"), "{out}");
+    }
+
+    #[test]
+    fn lines_carry_the_agents_project() {
+        let row = |agent: Option<&str>| ActivityRow {
+            seq: 1,
+            ts: "2026-12-08T08:14:09Z".into(),
+            kind: "state".into(),
+            agent: agent.map(String::from),
+            msg_id: None,
+            thread_id: None,
+            body: serde_json::json!({"handle": "agl-claude@mac", "state": "surfaced"}),
+            text: None,
+        };
+        let projects: HashMap<String, String> = [("agt_1".to_string(), "agentlan".to_string()), ("agt_2".to_string(), "peptrack".to_string())].into();
+        let known = render(&row(Some("agt_1")), &project_tag(&row(Some("agt_1")), &projects, 8));
+        assert!(known.ends_with("09  [agentlan]    ✓ seen by agl-claude@mac"), "{known:?}");
+        let unknown = render(&row(Some("agt_9")), &project_tag(&row(Some("agt_9")), &projects, 8));
+        assert_eq!(unknown.find('✓'), known.find('✓'), "unlabelled lines stay aligned: {unknown:?}");
+        let none = render(&row(Some("agt_1")), &project_tag(&row(Some("agt_1")), &HashMap::new(), 0));
+        assert!(none.ends_with(":09    ✓ seen by agl-claude@mac"), "no projects: unchanged: {none:?}");
     }
 
     #[test]

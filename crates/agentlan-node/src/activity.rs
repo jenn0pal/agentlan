@@ -196,6 +196,13 @@ pub fn read_local(home: &Path, f: &LogFilter) -> Result<Page> {
 /// of messages, the hub's delivery-update times, event sequence numbers), never a
 /// sender-supplied time. Only the fields shown are read from each message; the text only
 /// with `with_text`.
+/// The server's agents and their projects (agent id → project), for labelling the network view.
+pub fn network_projects(home: &Path) -> Result<std::collections::HashMap<String, String>> {
+    let c = open_ro(&home.join("hub").join("hub.db"))?;
+    let mut st = c.prepare("SELECT agent_id, json_extract(profile, '$.project') FROM agents WHERE json_extract(profile, '$.project') IS NOT NULL")?;
+    Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+}
+
 pub fn read_network(home: &Path, f: &LogFilter) -> Result<Page> {
     let path = home.join("hub").join("hub.db");
     if !path.exists() {

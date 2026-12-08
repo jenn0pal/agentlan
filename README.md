@@ -348,12 +348,15 @@ agentlan log --json               # one JSON object per line, for scripts
 ```
 
 ```text
-17:04:09    ● backend@pc-one connected (claude-code · role backend)
-17:04:10  backend@pc-one → reviewer@pc-two  request  "PR 12"  (via server)  thr_…5GV6QV
-17:04:10    ↳ backend@pc-one got it from reviewer@pc-two  "Re: PR 12" (via server)
-17:04:10    ✓✓ handled by backend@pc-one  "Re: PR 12"
-17:05:31    ⚡ live → codex@pc-one: 1 new (codex turn/start)
+── network home-lab · this PC pc-one ──
+17:04:09  [shop]      ● backend@pc-one connected (claude-code · role backend)
+17:04:10  [shop]    backend@pc-one → reviewer@pc-two  request  "PR 12"  (via server)  thr_…5GV6QV
+17:04:10  [shop]      ↳ backend@pc-one got it from reviewer@pc-two  "Re: PR 12" (via server)
+17:04:10  [shop]      ✓✓ handled by backend@pc-one  "Re: PR 12"
+17:05:31  [docs]      ⚡ live → codex@pc-one: 1 new (codex turn/start)
 ```
+
+The first line names the network and the PC. Each line then shows the project of the agent it's about, and every handle ends in the PC it's on (`@pc-one`).
 
 - **Where the record lives:** each PC keeps its own activity record for 14 days, at most 100,000 entries.
 - **Housekeeping:** once an hour, each PC drops read mail older than 14 days, and the server drops expired messages and old events past the same 14 days. Unread mail stays until it's read, or until its agent is removed.
