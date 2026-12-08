@@ -176,6 +176,10 @@ struct PendingSend {
     deadline: Instant,
 }
 
+/// Inbox rows (`i`, joined to messages `m`) that may wake a worker: never seen, and not
+/// in a thread the loop guard paused.
+const WAKE_MAIL: &str = "i.state='stored' AND NOT EXISTS (SELECT 1 FROM paused p WHERE p.key = 'thread:' || json_extract(m.envelope, '$.threadId'))";
+
 pub struct NodeState {
     home: PathBuf,
     db: Connection,
@@ -1969,10 +1973,7 @@ impl NodeState {
     /// never come back. Schedule one for each wake-enabled worker with mail it has never
     /// seen, outside paused threads. Mail it saw and left is not a reason to wake it again.
     fn reconcile_wakes(&mut self) -> Result<()> {
-        let mut st = self.db.prepare(
-            "SELECT DISTINCT i.agent_id FROM inbox i JOIN messages m USING(msg_id) WHERE i.state='stored'
-               AND NOT EXISTS (SELECT 1 FROM paused p WHERE p.key = 'thread:' || json_extract(m.envelope, '$.threadId'))",
-        )?;
+        let mut st = self.db.prepare(&format!("SELECT DISTINCT i.agent_id FROM inbox i JOIN messages m USING(msg_id) WHERE {WAKE_MAIL}"))?;
         let agents: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         drop(st);
         let due = Instant::now() + WakeLimits::from_env().debounce;
@@ -2019,7 +2020,12 @@ impl NodeState {
             if self.sessions.contains_key(&agent) || self.wake_inflight.contains_key(&agent) {
                 continue;
             }
-            let unread = self.unread_count(&agent)?;
+            // Only mail it has never seen, outside paused threads, is a reason to wake it.
+            let unread: i64 = self.db.query_row(
+                &format!("SELECT COUNT(*) FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND {WAKE_MAIL}"),
+                params![agent],
+                |r| r.get(0),
+            )?;
             if unread == 0 {
                 continue;
             }
@@ -2029,13 +2035,16 @@ impl NodeState {
             if self.budget_used(&key, hour)? >= limits.per_hour {
                 warn!("wake: {} skipped: {} wakes this hour (AGENTLAN_WAKE_PER_HOUR)", self.handle_of(&p), limits.per_hour);
                 self.record_wake(&agent, None, &format!("skipped: reached {} wakes this hour", limits.per_hour), 0.0, None);
+                // Try again when the hour turns, so the mail isn't stranded.
+                let next_hour = Duration::from_secs((3600 - now().timestamp().rem_euclid(3600)) as u64 + 1);
+                self.wake_due.insert(agent, now_i + next_hour);
                 continue;
             }
             self.db.execute("INSERT INTO budget(key, window, count) VALUES(?1,?2,1) ON CONFLICT(key, window) DO UPDATE SET count=count+1", params![key, hour])?;
             let latest: Option<Amf> = self
                 .db
                 .query_row(
-                    "SELECT m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.state!='acked' ORDER BY i.rowid DESC LIMIT 1",
+                    &format!("SELECT m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND {WAKE_MAIL} ORDER BY i.rowid DESC LIMIT 1"),
                     params![agent],
                     |r| r.get::<_, String>(0),
                 )
@@ -2682,6 +2691,47 @@ mod tests {
         st.wake_due.clear();
         st.reconcile_wakes().unwrap();
         assert_eq!(st.wake_due.keys().collect::<Vec<_>>(), [&w]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A worker isn't woken for mail only in paused threads, and a wake refused by the
+    /// hourly limit stays due for the next hour instead of being dropped.
+    #[tokio::test]
+    async fn wakes_skip_paused_mail_and_retry_after_the_hourly_limit() {
+        let (mut st, home) = test_state("wakegate");
+        crate::add_agent(&home, "wk", "build", None, "generic", AgentMode::Worker).unwrap();
+        let cfg = crate::wake::WakeConfig {
+            name: "wk".into(),
+            preset: crate::wake::Preset::Custom,
+            argv: vec!["/nonexistent/agentlan-test-agent".into()],
+            cwd: home.clone(),
+            access: crate::wake::Access::Messages,
+            timeout_s: 5,
+            env: Default::default(),
+            rev: 1,
+            session_id: None,
+            last: None,
+        };
+        let w = crate::enable_wake(&home, "wk", cfg).unwrap().agent_id;
+        st.reload_profiles();
+        let past = Instant::now() - Duration::from_secs(1);
+
+        let mut paused = mail("msg_paused");
+        paused.thread_id = "thr_paused".into();
+        st.db.execute("INSERT INTO paused(key, paused_at, reason) VALUES('thread:thr_paused', ?1, 'loop')", params![now().to_rfc3339()]).unwrap();
+        assert!(st.store_inbox(&w, &paused, false).unwrap());
+        st.wake_due.insert(w.clone(), past);
+        st.fire_wakes().unwrap();
+        assert!(st.wake_inflight.is_empty() && st.wake_due.is_empty(), "no wake for paused-only mail");
+
+        assert!(st.store_inbox(&w, &mail("msg_new"), false).unwrap());
+        let hour = now().timestamp() / 3600;
+        st.db.execute("INSERT INTO budget(key, window, count) VALUES(?1, ?2, 1000)", params![format!("wake:{w}"), hour]).unwrap();
+        st.wake_due.insert(w.clone(), past);
+        st.fire_wakes().unwrap();
+        assert!(st.wake_inflight.is_empty(), "over the hourly limit");
+        let due = st.wake_due.get(&w).copied().expect("still due after the limit");
+        assert!(due > Instant::now() && due <= Instant::now() + Duration::from_secs(3601), "due when the hour turns");
         let _ = std::fs::remove_dir_all(&home);
     }
 
