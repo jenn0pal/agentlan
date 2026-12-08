@@ -427,9 +427,9 @@ enum AgentCmd {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    /// Remove this PC's agents that registered themselves and have had no session for a
-    /// while (by default the agent expiry, 7 days, after which they'd go on their own).
-    /// Pinned profiles (made with `agent add`, or `agent pin`) and workers stay; remove
+    /// Remove this PC's unpinned interactive agents that have had no session for a while
+    /// (by default the agent expiry, 7 days, after which they'd go on their own). Pinned
+    /// profiles (made with `agent add`, or `agent pin`), workers and scripts stay; remove
     /// those with `agent rm`.
     Prune {
         /// Idle for at least this many days (0 = every one without a live session; right
