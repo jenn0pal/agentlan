@@ -422,14 +422,15 @@ enum AgentCmd {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    /// Let agents expire again, like ones that registered themselves.
+    /// Clear the pin: an interactive agent can expire again (workers and scripts never do).
     Unpin {
         #[arg(required = true)]
         names: Vec<String>,
     },
     /// Remove this PC's agents that registered themselves and have had no session for a
     /// while (by default the agent expiry, 7 days, after which they'd go on their own).
-    /// Profiles made with `agent add` stay; remove those with `agent rm`.
+    /// Pinned profiles (made with `agent add`, or `agent pin`) and workers stay; remove
+    /// those with `agent rm`.
     Prune {
         /// Idle for at least this many days (0 = every one without a live session; right
         /// after a node restart, open sessions count only once they've made a call).
@@ -727,7 +728,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             }
             AgentCmd::Unpin { names } => {
                 agentlan_node::set_pinned(home, &names, false)?;
-                println!("✓ unpinned {}: it can expire again, like agents that registered themselves", names.join(", "));
+                println!("✓ unpinned {} (an interactive agent now expires after a while without a session; workers and scripts never do)", names.join(", "));
             }
             AgentCmd::Prune { days, dry_run, json } => {
                 if days.is_some_and(|d| !d.is_finite() || d < 0.0) {
