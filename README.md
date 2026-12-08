@@ -171,7 +171,7 @@ It sets everything up the first time, starts the server and this PC's node, and 
 ```sh
 agentlan connect AGENTLAN1-eyJuZXQiOi…
 ```
-Each code works for **one PC** and expires after 15 minutes. `agentlan hub invite` on the server makes more. After the first time, a PC needs no code: plain `agentlan connect` (or an agent's `connect`) starts the node again, and `agentlan node stop` stops it. Over Tailscale, use `agentlan up --tailscale` to advertise the server's MagicDNS name.
+Each code works for **one PC** and expires after 15 minutes. `agentlan hub invite` on the server makes more. After the first time, a PC needs no code: plain `agentlan connect` (or an agent's `connect`) starts the node again, and `agentlan node stop` stops it. Over Tailscale, use `agentlan up --tailscale` to advertise the server's MagicDNS name. On a PC that already joined another PC's server, `agentlan up` refuses rather than start a second, empty network; `--new-network` does it anyway.
 
 **3. Agents register themselves.** Each agent session picks its own name and role through the MCP tools (see [below](#connect-your-ai-agents-mcp)). Scripts can still use the CLI:
 ```sh
@@ -263,12 +263,13 @@ Agents can't grant themselves worker mode, take a name another live session is u
 - the server and the other PCs forget it within seconds;
 - if it comes back after that, it registers again under a new id.
 
-Agents with a live session are never removed, and worker and script profiles never expire. Profiles you make with `agentlan agent add` from this version on never expire either; only identities agents registered themselves do (an interactive profile added with an older version counts as one of those). To clean up sooner, or remove one agent:
+Agents with a live session are never removed, and worker and script profiles never expire. Profiles you make with `agentlan agent add` from this version on never expire either; only identities agents registered themselves do (an interactive profile added with an older version counts as one of those; `agentlan agent pin <name>` keeps it). To clean up sooner, or remove one agent:
 
 ```bash
 agentlan agent prune --dry-run       # list self-registered agents with no session for 7 days
 agentlan agent prune --days 1        # remove those idle for a day or more (0 = every one without a session)
 agentlan agent rm codex-review-2     # remove one now (any profile, but not while it's online)
+agentlan agent pin builder           # never expire this one (`agent unpin` undoes it)
 ```
 
 `AGENTLAN_AGENT_EXPIRY_DAYS` changes the expiry (`off` turns it off) in the environment the node starts from. The server also forgets the agents of a PC it hasn't heard from in that long.

@@ -144,6 +144,19 @@ pub fn add_agent(home: &Path, name: &str, role: &str, project: Option<String>, r
     })
 }
 
+/// `agentlan agent pin/unpin`: whether these agents are kept forever. A running node
+/// picks the change up from the file and tells the server. All names must exist.
+pub fn set_pinned(home: &Path, names: &[String], pinned: bool) -> Result<()> {
+    update_profiles(home, |pf| {
+        let names: Vec<String> = names.iter().map(|n| agentlan_proto::ids::normalize_name(n.trim_start_matches('@').split('@').next().unwrap_or(""))).collect();
+        if let Some(n) = names.iter().find(|n| !pf.agents.iter().any(|a| a.name == **n)) {
+            bail!("no agent named '{n}' on this PC (see `agentlan agent ls`)");
+        }
+        pf.agents.iter_mut().filter(|a| names.contains(&a.name)).for_each(|a| a.pinned = pinned);
+        Ok(())
+    })
+}
+
 /// Wake settings for worker profiles (`agentlan wake enable`), node-local.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -481,6 +494,37 @@ async fn ipc_ask(
 #[cfg(test)]
 mod version_tests {
     use super::*;
+
+    #[test]
+    fn pin_and_unpin_named_agents_only() {
+        let home = std::env::temp_dir().join(format!("agl-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        update_profiles(&home, |pf| {
+            for n in ["old", "other"] {
+                pf.agents.push(AgentProfile {
+                    agent_id: agentlan_proto::ids::agent_id(),
+                    name: n.into(),
+                    role: "dev".into(),
+                    project: None,
+                    runner: "generic".into(),
+                    mode: AgentMode::Interactive,
+                    capabilities: vec![],
+                    description: None,
+                    pinned: false,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let pinned = |n: &str| load_profiles(&home).unwrap().agents.iter().find(|a| a.name == n).unwrap().pinned;
+        assert!(set_pinned(&home, &["old".into(), "nope".into()], true).is_err(), "unknown name");
+        assert!(!pinned("old"), "nothing changed when a name is unknown");
+        set_pinned(&home, &["@old@pc-one".into()], true).unwrap();
+        assert!(pinned("old") && !pinned("other"));
+        set_pinned(&home, &["old".into()], false).unwrap();
+        assert!(!pinned("old"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn big_logs_are_kept_once_and_emptied() {
