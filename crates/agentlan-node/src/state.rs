@@ -1093,7 +1093,9 @@ impl NodeState {
     /// Remove local agents not in use: profile, unread mail and wake setup. The server
     /// learns on the next resync, so with `resync` the link reconnects (one resync for the
     /// whole batch; sessions carry on across it).
-    fn forget(&mut self, ids: &HashSet<String>, reason: &str, resync: bool) -> Result<Vec<AgentProfile>> {
+    /// `expiring` (expiry and prune): only agents that can expire, checked again on the
+    /// profiles as stored, since one may have been pinned after it was picked.
+    fn forget(&mut self, ids: &HashSet<String>, reason: &str, resync: bool, expiring: bool) -> Result<Vec<AgentProfile>> {
         let mut free = HashSet::new();
         for id in ids {
             if self.busy_reason(id)?.is_none() {
@@ -1105,7 +1107,9 @@ impl NodeState {
             return Ok(vec![]);
         }
         let removed = crate::update_profiles(&self.home, |pf| {
-            let (gone, keep): (Vec<AgentProfile>, Vec<AgentProfile>) = std::mem::take(&mut pf.agents).into_iter().partition(|a| ids.contains(&a.agent_id));
+            let (gone, keep): (Vec<AgentProfile>, Vec<AgentProfile>) = std::mem::take(&mut pf.agents)
+                .into_iter()
+                .partition(|a| ids.contains(&a.agent_id) && (!expiring || (a.mode == AgentMode::Interactive && !a.pinned)));
             pf.agents = keep;
             Ok(gone)
         })?;
@@ -1161,7 +1165,7 @@ impl NodeState {
         let Some(idle) = agentlan_proto::agent_expiry() else { return };
         let r = self.idle_agents(Some(now() - idle), false).and_then(|list| {
             let ids: HashSet<String> = list.into_iter().map(|(p, _)| p.agent_id).collect();
-            self.forget(&ids, "expired", resync)
+            self.forget(&ids, "expired", resync, true)
         });
         if let Err(e) = r {
             warn!("node: agent expiry failed: {e:#}");
@@ -1223,7 +1227,7 @@ impl NodeState {
         if !dry_run {
             let ids: HashSet<String> = picked.iter().map(|(p, _)| p.agent_id.clone()).collect();
             let reason = if names.is_empty() { "pruned" } else { "removed" };
-            let removed = self.forget(&ids, reason, true).map_err(|e| IpcErr("PROFILE_WRITE", format!("{e:#}")))?;
+            let removed = self.forget(&ids, reason, true, names.is_empty()).map_err(|e| IpcErr("PROFILE_WRITE", format!("{e:#}")))?;
             let gone: HashSet<&str> = removed.iter().map(|p| p.agent_id.as_str()).collect();
             list.retain(|v| v["agentId"].as_str().is_some_and(|id| gone.contains(id)));
         }
@@ -2732,6 +2736,22 @@ mod tests {
         assert!(st.wake_inflight.is_empty(), "over the hourly limit");
         let due = st.wake_due.get(&w).copied().expect("still due after the limit");
         assert!(due > Instant::now() && due <= Instant::now() + Duration::from_secs(3601), "due when the hour turns");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An agent pinned after expiry picked it (the node hasn't re-read the profiles yet)
+    /// is kept; `agent rm` still removes a pinned one.
+    #[tokio::test]
+    async fn expiry_keeps_an_agent_pinned_meanwhile() {
+        let (mut st, home) = test_state("pinrace");
+        let id = crate::add_agent(&home, "old", "dev", None, "generic", AgentMode::Interactive).unwrap().agent_id;
+        crate::set_pinned(&home, &["old".into()], false).unwrap();
+        st.reload_profiles();
+        let ids: HashSet<String> = [id.clone()].into();
+        crate::set_pinned(&home, &["old".into()], true).unwrap(); // not reloaded: cache says unpinned
+        assert!(st.forget(&ids, "expired", false, true).unwrap().is_empty(), "pinned meanwhile: kept");
+        assert!(crate::load_profiles(&home).unwrap().agents.iter().any(|a| a.agent_id == id));
+        assert_eq!(st.forget(&ids, "removed", false, false).unwrap().len(), 1, "agent rm removes it");
         let _ = std::fs::remove_dir_all(&home);
     }
 

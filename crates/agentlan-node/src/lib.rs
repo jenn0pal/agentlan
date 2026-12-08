@@ -144,6 +144,30 @@ pub fn add_agent(home: &Path, name: &str, role: &str, project: Option<String>, r
     })
 }
 
+/// `agentlan agent pin/unpin`: whether these agents are kept forever. A running node
+/// picks the change up from the file and tells the server. All names must exist.
+pub fn set_pinned(home: &Path, names: &[String], pinned: bool) -> Result<()> {
+    let alias = load_config(home).map(|c| c.alias).ok();
+    update_profiles(home, |pf| {
+        let mut ids = vec![];
+        // Same matching as the node's `find_local` (`agent rm`): a name, an agent id, or a
+        // handle for this PC; another PC's handle is never taken for a local namesake.
+        for key in names.iter().map(|k| k.trim_start_matches('@')) {
+            let name = match agentlan_proto::ids::split_handle(key) {
+                Some((n, a)) if alias.as_deref() == Some(a) => n,
+                Some((_, a)) => bail!("'{key}' is an agent on {a}, not this PC; pin it there"),
+                None => key,
+            };
+            let Some(p) = pf.agents.iter().find(|p| p.agent_id == key || p.name == name) else {
+                bail!("no agent '{key}' on this PC (see `agentlan agent ls`)");
+            };
+            ids.push(p.agent_id.clone());
+        }
+        pf.agents.iter_mut().filter(|a| ids.contains(&a.agent_id)).for_each(|a| a.pinned = pinned);
+        Ok(())
+    })
+}
+
 /// Wake settings for worker profiles (`agentlan wake enable`), node-local.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -481,6 +505,49 @@ async fn ipc_ask(
 #[cfg(test)]
 mod version_tests {
     use super::*;
+
+    #[test]
+    fn pin_and_unpin_named_agents_only() {
+        let home = std::env::temp_dir().join(format!("agl-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        update_profiles(&home, |pf| {
+            for n in ["old", "other"] {
+                pf.agents.push(AgentProfile {
+                    agent_id: agentlan_proto::ids::agent_id(),
+                    name: n.into(),
+                    role: "dev".into(),
+                    project: None,
+                    runner: "generic".into(),
+                    mode: AgentMode::Interactive,
+                    capabilities: vec![],
+                    description: None,
+                    pinned: false,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let nf = NodeFile {
+            net: "n".into(),
+            machine_id: "mch_x".into(),
+            alias: "pc-one".into(),
+            hub_key: String::new(),
+            hub_addrs: vec![],
+            static_hub: None,
+            share_hardware: true,
+        };
+        std::fs::write(config_path(&home), serde_json::to_string(&nf).unwrap()).unwrap();
+        let prof = |n: &str| load_profiles(&home).unwrap().agents.into_iter().find(|a| a.name == n).unwrap();
+        let pinned = |n: &str| prof(n).pinned;
+        assert!(set_pinned(&home, &["old".into(), "nope".into()], true).is_err(), "unknown name");
+        assert!(set_pinned(&home, &["old@pc-two".into()], true).is_err(), "another PC's agent");
+        assert!(!pinned("old"), "nothing changed on an error");
+        set_pinned(&home, &["@old@pc-one".into()], true).unwrap();
+        assert!(pinned("old") && !pinned("other"));
+        set_pinned(&home, &[prof("old").agent_id], false).unwrap();
+        assert!(!pinned("old"), "by agent id");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn big_logs_are_kept_once_and_emptied() {

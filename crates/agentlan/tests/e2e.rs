@@ -1312,6 +1312,18 @@ fn notification(rx: &mpsc::Receiver<Value>, method: &str, max: Duration) -> Opti
 /// Live delivery to an open Claude Code session: new mail is pushed as a channel
 /// notification carrying a pointer only (never the message text); mail a waiting call
 /// already took isn't pushed.
+/// `up` on a PC that joined another PC's server refuses instead of starting a second,
+/// empty network, unless asked to with --new-network.
+#[test]
+fn up_on_a_joined_pc_refuses() {
+    let mut e = Env::new();
+    e.network(&[("n1", "pc-one")]);
+    let out = e.cmd("n1", &["up"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("already belongs to network") && err.contains("--new-network"), "{err}");
+    assert!(!e.home("n1").join("hub").join("hub.json").exists(), "no second server created");
+}
+
 /// A session started for a ready-made profile (`mcp --agent X`, no `--runner`) is pointed at
 /// mail that arrives before its first tool call: the host is known from the handshake.
 #[test]

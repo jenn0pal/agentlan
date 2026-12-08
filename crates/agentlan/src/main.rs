@@ -49,6 +49,10 @@ enum Cmd {
         /// This PC's name on the network (default: hostname).
         #[arg(long)]
         alias: Option<String>,
+        /// Start a new, separate network even though this PC already belongs to one
+        /// (this PC itself stays on the network it joined).
+        #[arg(long)]
+        new_network: bool,
     },
     /// One command for every other PC: joins on first run (needs the join code), then runs the node.
     Connect {
@@ -412,9 +416,21 @@ enum AgentCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Remove this PC's agents that registered themselves and have had no session for a
-    /// while (by default the agent expiry, 7 days, after which they'd go on their own).
-    /// Profiles made with `agent add` stay; remove those with `agent rm`.
+    /// Keep agents forever, like ones made with `agent add` (agents that registered
+    /// themselves expire after 7 days without a session).
+    Pin {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Clear the pin: an interactive agent can expire again (workers and scripts never do).
+    Unpin {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Remove this PC's unpinned interactive agents that have had no session for a while
+    /// (by default the agent expiry, 7 days, after which they'd go on their own). Pinned
+    /// profiles (made with `agent add`, or `agent pin`), workers and scripts stay; remove
+    /// those with `agent rm`.
     Prune {
         /// Idle for at least this many days (0 = every one without a live session; right
         /// after a node restart, open sessions count only once they've made a call).
@@ -498,7 +514,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                 }
             }
         },
-        Cmd::Up { name, listen, advertise, tailscale, alias } => {
+        Cmd::Up { name, listen, advertise, tailscale, alias, new_network } => {
             // The background service already runs this server: just print a join code.
             if service::running_for(home) {
                 let hf = agentlan_hub::load(home)?;
@@ -519,6 +535,22 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                     eprintln!("(--listen, --alias and --name don't apply while the service runs the server)");
                 }
                 return Ok(());
+            }
+            // A PC that joined someone else's server would quietly get a second, empty
+            // network here; new PCs given its code would never see the real one.
+            if !new_network
+                && !agentlan_hub::hub_dir(home).join("hub.json").exists()
+                && let Ok(cfg) = agentlan_node::load_config(home)
+            {
+                bail!(
+                    "this PC already belongs to network '{}' as '{}', whose server runs on another PC ({}).\n\
+                     `agentlan up` here would start a second, separate network without any of your agents.\n\
+                     To run this PC's node on the existing network: agentlan connect\n\
+                     To start a separate network anyway: agentlan up --new-network",
+                    cfg.net,
+                    cfg.alias,
+                    cfg.hub_addrs.join(", ")
+                );
             }
             // The node may already be running (e.g. started by an agent's `connect`): then only
             // the server starts here and the node is left as it is.
@@ -684,11 +716,20 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                     println!("{}", serde_json::to_string(&pf.agents)?);
                 } else {
                     for p in pf.agents {
-                        println!("{:<28} {:<14} role={:<10} runner={:<12} project={}", p.agent_id, p.name, p.role, p.runner, p.project.unwrap_or_else(|| "-".into()));
+                        let pin = if p.pinned { "  (pinned)" } else { "" };
+                        println!("{:<28} {:<14} role={:<10} runner={:<12} project={}{pin}", p.agent_id, p.name, p.role, p.runner, p.project.unwrap_or_else(|| "-".into()));
                     }
                 }
             }
             AgentCmd::Rm { names, json } => forget_agents(home, names, None, false, json).await?,
+            AgentCmd::Pin { names } => {
+                agentlan_node::set_pinned(home, &names, true)?;
+                println!("✓ pinned {}: kept until you remove them with `agentlan agent rm`", names.join(", "));
+            }
+            AgentCmd::Unpin { names } => {
+                agentlan_node::set_pinned(home, &names, false)?;
+                println!("✓ unpinned {} (an interactive agent now expires after a while without a session; workers and scripts never do)", names.join(", "));
+            }
             AgentCmd::Prune { days, dry_run, json } => {
                 if days.is_some_and(|d| !d.is_finite() || d < 0.0) {
                     bail!("--days must be 0 or more");
