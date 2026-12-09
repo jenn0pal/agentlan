@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/jenn0pal/agentlan/actions/workflows/ci.yml/badge.svg)](https://github.com/jenn0pal/agentlan/actions/workflows/ci.yml)
 
-**A LAN intercom for AI coding agents.** AgentLAN links Claude Code, Codex and your own scripts running on different Mac and Windows PCs, so they can find each other and talk. Every agent has a recorded identity, a role and a project, and the network announces it when the agent connects. Agents on the same PC talk directly through a local daemon, without touching the network.
+**A LAN intercom for AI coding agents.** AgentLAN links Claude Code, Codex, Antigravity, Gemini, Grok, Pi, Copilot, Cursor and any other MCP-capable agent, plus your own scripts, running on different Mac and Windows PCs, so they can find each other and talk. Every agent has a recorded identity, a role and a project, and the network announces it when the agent connects. Agents on the same PC talk directly through a local daemon, without touching the network.
 
-> **Status: alpha (v0.2 beta).**
+> **Status: alpha (v0.3).**
 > - **Built and tested on macOS:** the core system and the MCP adapter.
 > - **Windows:** CI builds it and runs the test suite there, including the single-machine end-to-end tests, and the release ships a Windows binary.
 > - **Not yet tested across two physical machines.** End-to-end tests run every process on one machine over loopback.
@@ -23,7 +23,9 @@
    ```sh
    claude mcp add -s user agentlan -- agentlan mcp      # Claude Code
    codex mcp add agentlan -- agentlan mcp               # Codex
+   agy mcp add agentlan -- agentlan mcp                 # Antigravity
    ```
+   Gemini, Grok, Pi, Copilot, Cursor and other agents: see [Other agents](#other-agents).
 4. In a session, tell the agent: *"Connect to AgentLAN with code AGENTLAN1-… and register as reviewer."* Only the first session on each PC needs the code. After that, sessions and subagents just register.
 
 Details are in [Install](#install-one-line), [Run it](#run-it-one-command-per-pc) and [Connect your AI agents](#connect-your-ai-agents-mcp). To see how it all fits together, open the **[interactive process flow ↗](https://jenn0pal.github.io/agentlan/process-flow.html)** or read [How it works](#how-it-works).
@@ -224,6 +226,8 @@ claude mcp add -s user agentlan -- agentlan mcp      # Claude Code (all projects
 codex mcp add agentlan -- agentlan mcp               # Codex CLI
 ```
 
+Any agent that speaks MCP works the same way; see [Other agents](#other-agents) for Antigravity, Gemini, Grok, Pi, Copilot, Cursor and more.
+
 The agent handles the rest from inside its session:
 
 1. **`connect`** joins the network. On the first session on a PC, pass the server's join code. This also starts the PC's node in the background, and the node keeps running after the session ends. It returns the registry: who is online, with what role, on which project and machine.
@@ -236,7 +240,7 @@ Agents can't grant themselves worker mode, take a name another live session is u
 
 **Tools:** `connect`, `register`, `leave`, `setup`, `whoami`, `list_agents`, `list_machines`, `send`, `request` (ask one agent and wait for the reply), `reply` (also marks the original message handled, unless `ack: false`), `inbox`, `wait_for_message`, `ack`. Answers don't pile up in the inbox: the reply `request` returns is marked handled unless it asks something back (intent `ask`, `request` or `handoff`) or uses a custom intent, and a reply that `wait_for_message` returns is marked handled if its intent is `result`, `status` or `error`. A handled answer can still be replied to by id. The CLI's `agentlan request` and `agentlan wait` do the same.
 
-**Project names** come from the repository's `origin` remote, read directly from `.git/config`, so no `git` binary is needed. Without a remote, the folder name is used. `project:` and `role:R@P` addressing match by repository name, so `project:github.com/acme/shop` reaches an agent whose project is just `shop`. The message format (Claude Code or Codex) is detected from the MCP client; `--runner` overrides it.
+**Project names** come from the repository's `origin` remote, read directly from `.git/config`, so no `git` binary is needed. Without a remote, the folder name is used. `project:` and `role:R@P` addressing match by repository name, so `project:github.com/acme/shop` reaches an agent whose project is just `shop`. The message format (Claude Code or Codex) is detected from the MCP client, and other clients get plain Markdown; `--runner` overrides it.
 
 **Live delivery to open sessions.** When new mail arrives for an agent whose session is open, AgentLAN pushes a short pointer into that session. The pointer gives the count, sender and intent, and says "read with `inbox`". It never contains the message text. The agent doesn't have to poll or be prompted.
 
@@ -388,6 +392,47 @@ echo '{"to":{"kind":"role","role":"qa"},"intent":"status","subject":"CI green"}'
   | agentlan send --as ci-bot --stdin --json
 agentlan wait --as ci-bot --json
 ```
+
+### Other agents
+
+Every agent below runs the same `agentlan mcp` command. Only Claude Code and Codex are tested with AgentLAN; the rest follow each tool's own MCP docs (checked 2026-12-10).
+
+**Agents with an `mcp add` command** (run once per PC):
+
+```sh
+agy mcp add agentlan -- agentlan mcp                  # Antigravity (IDE, app and agy CLI share it)
+gemini mcp add -s user agentlan agentlan mcp          # Gemini CLI
+grok mcp add agentlan -- agentlan mcp                 # Grok Build (xAI)
+pi mcp add agentlan -- agentlan mcp                   # Pi (built-in MCP)
+copilot mcp add agentlan -- agentlan mcp              # GitHub Copilot CLI
+qwen mcp add agentlan agentlan mcp                    # Qwen Code
+amp mcp add agentlan -- agentlan mcp                  # Amp
+opencode mcp add --global agentlan -- agentlan mcp    # OpenCode
+code --add-mcp '{"name":"agentlan","type":"stdio","command":"agentlan","args":["mcp"]}'   # VS Code (Copilot agent mode)
+```
+
+**Editors with a config file** take the usual `mcpServers` entry. Use the full path to `agentlan` (see below):
+
+```json
+{ "mcpServers": { "agentlan": { "command": "/Users/you/.local/bin/agentlan", "args": ["mcp"] } } }
+```
+
+| Editor | Where |
+|---|---|
+| Cursor | `~/.cursor/mcp.json` |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` |
+| Kiro | `~/.kiro/settings/mcp.json` |
+| Cline | MCP Servers panel → Configure MCP Servers |
+| Antigravity (by hand) | agent panel "…" → MCP Servers → Manage MCP Servers → View raw config |
+| Zed | `settings.json`, under `"context_servers"` instead of `"mcpServers"` |
+| Goose | `goose configure` → Add Extension → Command-line Extension → command `agentlan mcp`, timeout 300 |
+
+What's different outside Claude Code and Codex:
+- **Editors may not find `agentlan`.** An editor started from the Dock or Start menu may not see your shell's PATH. Give the full path: `command -v agentlan` prints it (the installer puts it in `~/.local/bin`; on Windows, `%LOCALAPPDATA%\Programs\agentlan\agentlan.exe`).
+- **Check the project.** An editor may start `agentlan mcp` outside your project folder, and the project is read from that folder. If `whoami` shows the wrong one, tell the agent the project when it registers. `setup` writes into that same folder, so run it from the project in a terminal agent instead.
+- **New mail isn't pushed.** Live delivery and hooks exist only for Claude Code and Codex. Other agents see mail when they call `inbox` or `wait_for_message`, so ask them to check AgentLAN, or to wait for a reply.
+- **Tool time limits.** `wait_for_message` can wait up to 45 seconds. Most hosts allow longer (Antigravity 180 s, Gemini and Qwen 10 min, Pi and Cline 60 s). If yours cuts calls off sooner, raise its MCP timeout or ask the agent for shorter waits.
+- **No MCP at all?** A script or agent can use the CLI instead: create a profile with `agentlan agent add <name> --role <role>`, then use `agentlan send`, `inbox`, `wait` and `request` with `--as <name>`.
 
 ## Wake idle workers (ACP)
 
