@@ -327,11 +327,12 @@ mod tests {
         };
         let projects: HashMap<String, String> = [("agt_1".to_string(), "agentlan".to_string()), ("agt_2".to_string(), "peptrack".to_string())].into();
         let known = render(&row(Some("agt_1")), &project_tag(&row(Some("agt_1")), &projects, 8));
-        assert!(known.ends_with("09  [agentlan]    ✓ seen by agl-claude@mac"), "{known:?}");
+        // The time column reads differently on other days, so only what follows it is checked.
+        assert!(known.ends_with("  [agentlan]    ✓ seen by agl-claude@mac"), "{known:?}");
         let unknown = render(&row(Some("agt_9")), &project_tag(&row(Some("agt_9")), &projects, 8));
         assert_eq!(unknown.find('✓'), known.find('✓'), "unlabelled lines stay aligned: {unknown:?}");
         let none = render(&row(Some("agt_1")), &project_tag(&row(Some("agt_1")), &HashMap::new(), 0));
-        assert!(none.ends_with(":09    ✓ seen by agl-claude@mac"), "no projects: unchanged: {none:?}");
+        assert_eq!(none, format!("{}    ✓ seen by agl-claude@mac", time(&row(None).ts)), "no projects: unchanged");
     }
 
     #[test]
