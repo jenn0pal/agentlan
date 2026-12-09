@@ -20,8 +20,23 @@ use interprocess::local_socket::tokio::{Stream, prelude::*};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+/// The setup steps, shown under `agentlan --help` and `agentlan mcp --help` (keep in step
+/// with the README's quick start and the installers' next steps).
+const QUICK_START: &str = "\
+Quick start:
+  1. On the PC you pick as the server:   agentlan up   (prints a join code)
+     Keep it running in the background:  agentlan service install   (macOS, Linux)
+  2. Add the MCP tool to your agents, once per PC:
+       claude mcp add -s user agentlan -- agentlan mcp     # Claude Code
+       codex mcp add agentlan -- agentlan mcp              # Codex
+       agy mcp add agentlan -- agentlan mcp                # Antigravity
+     Gemini, Grok, Pi, Copilot, Cursor and others:
+       https://github.com/jenn0pal/agentlan#other-agents
+  3. Tell an agent: \"Connect to AgentLAN with code AGENTLAN1-... and register as <role>.\"
+     Only the first session on each PC needs the code.";
+
 #[derive(Parser)]
-#[command(name = "agentlan", version, about = "Link AI agents across PCs on your LAN")]
+#[command(name = "agentlan", version, about = "Link AI agents across PCs on your LAN", after_help = QUICK_START)]
 struct Cli {
     /// Data directory (default: per-user app data; env AGENTLAN_HOME).
     #[arg(long, global = true, env = "AGENTLAN_HOME")]
@@ -214,7 +229,9 @@ enum Cmd {
         as_agent: String,
         message_id: String,
     },
-    /// MCP stdio server for an AI agent (Claude Code, Codex, …). Stdout is the MCP channel.
+    /// MCP stdio server for an AI agent (Claude Code, Codex, Antigravity, Gemini, Grok, Pi, …).
+    /// Stdout is the MCP channel; you don't run it yourself, your agent does.
+    #[command(after_help = QUICK_START)]
     Mcp {
         /// Start as an existing agent profile (or `auto`: match the git remote of the working
         /// dir). Usually omitted: the agent calls `connect` and `register` itself.

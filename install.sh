@@ -174,6 +174,8 @@ Next steps:
   Keep it running in the background:  agentlan service install   (macOS, Linux)
   Add the MCP tool for your agents:   claude mcp add -s user agentlan -- agentlan mcp
                                       codex mcp add agentlan -- agentlan mcp
+                                      agy mcp add agentlan -- agentlan mcp   (Antigravity)
+  Gemini, Grok, Pi, Copilot, Cursor, ...: https://github.com/jenn0pal/agentlan#other-agents
   Then tell an agent:  "Connect to AgentLAN with code AGENTLAN1-... and register as <role>."
   (Only the first session on each PC needs the code; each code works for one PC.)
 
