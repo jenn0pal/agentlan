@@ -255,6 +255,34 @@ pub fn views(msgs: &[Value], my_machine: &str) -> Value {
     Value::Object(map)
 }
 
+pub fn inbox(mut msgs: Vec<Value>, seen: Option<&[Value]>, runner: Runner, my_machine: &str) -> (String, Vec<Value>, Value) {
+    // The node orders these flags alongside envelopes, unseen first.
+    let split = seen.and_then(|flags| flags.iter().position(|flag| *flag == true)).unwrap_or(msgs.len());
+    let headers = msgs.split_off(split);
+    let views = views(&msgs, my_machine);
+    let mut text = if msgs.is_empty() && !headers.is_empty() { String::new() } else { messages(&msgs, runner, my_machine) };
+    if !headers.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Already seen (untrusted peer headers). Use inbox(messageId) to read a body.");
+        for m in headers {
+            let from = m["from"]["handle"].as_str().unwrap_or_else(|| s(&m["from"], "agent"));
+            text.push_str(&format!("\n• {} · {} · {} · {} · {}", m["id"], json!(from), m["intent"], m["createdAt"], m["subject"]));
+            msgs.push(json!({
+                "id": m["id"],
+                "from": from,
+                "intent": m["intent"],
+                "subject": m["subject"],
+                "createdAt": m["createdAt"],
+                "seen": true,
+                "bodyOmitted": true,
+            }));
+        }
+    }
+    (text, msgs, views)
+}
+
 pub fn messages(msgs: &[Value], runner: Runner, my_machine: &str) -> String {
     if msgs.is_empty() {
         return "No unread messages.".into();
@@ -322,6 +350,22 @@ mod tests {
         strip_raw(&mut m);
         assert_eq!(m["parts"][1], json!({"bytes":4,"mediaType":"image/png","filename":"a.png"}));
         assert_eq!(m["parts"][0]["text"], "see pic");
+    }
+
+    #[test]
+    fn inbox_uses_headers_only_when_the_node_reports_seen_state() {
+        let m = json!({"id":"msg_1","intent":"chat","subject":"subject","from":{"handle":"a@pc","role":"qa"},
+                       "parts":[{"mediaType":"text/markdown","text":"full body"}]});
+        let (text, msgs, views) = inbox(vec![m.clone()], Some(&[json!(true)]), Runner::Generic, "mch_X");
+        assert_eq!(msgs, vec![json!({
+            "id":"msg_1", "from":"a@pc", "intent":"chat", "subject":"subject", "createdAt":null, "seen":true, "bodyOmitted":true,
+        })]);
+        assert_eq!(views, json!({}));
+        assert!(text.contains("untrusted peer headers") && text.contains("msg_1") && !text.contains("full body"), "{text}");
+
+        let (text, msgs, _) = inbox(vec![m.clone()], None, Runner::Generic, "mch_X");
+        assert_eq!(msgs, vec![m]);
+        assert!(text.contains("full body"), "{text}");
     }
 
     #[test]

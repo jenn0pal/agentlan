@@ -705,11 +705,19 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
     let interim = back.tool("reply", serde_json::json!({"messageId": m["id"], "text": "looking at it", "ack": false}));
     assert_eq!(interim["structuredContent"]["acked"], false, "{interim}");
     let still = back.tool("inbox", serde_json::json!({}));
-    assert!(still["structuredContent"]["messages"].as_array().unwrap().iter().any(|x| x["id"] == m["id"]), "{still}");
+    let header = &still["structuredContent"]["messages"][0];
+    assert_eq!(header["id"], m["id"], "{still}");
+    assert_eq!(header["bodyOmitted"], true, "{still}");
+    assert!(header.get("parts").is_none(), "{header}");
+    assert!(!still["content"][0]["text"].as_str().unwrap().contains("nit on token expiry"), "{still}");
+    let full = back.tool("inbox", serde_json::json!({"full": true}));
+    assert_eq!(full["structuredContent"]["messages"][0], *m, "{full}");
     let txt = inbox["content"][0]["text"].as_str().unwrap();
     assert!(txt.contains("<agentlan_message from=\"reviewer@pc-two\"") && txt.contains("untrusted=\"true\""), "{txt}");
     let acked = back.tool("ack", serde_json::json!({"messageId": m["id"]}));
     assert_eq!(acked["structuredContent"]["unread"]["count"], 0, "{acked}");
+    let fetched = back.tool("inbox", serde_json::json!({"messageId": m["id"]}));
+    assert_eq!(fetched["structuredContent"]["messages"][0], *m, "{fetched}");
 }
 
 fn inbox_subjects(e: &Env, home: &str, agent: &str) -> Vec<String> {

@@ -896,7 +896,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             }
         }
         Cmd::Inbox { as_agent, limit, json } => {
-            let v = call(home, IpcOp::Inbox { agent: Some(as_agent), limit, message_id: None }).await?;
+            let v = call(home, IpcOp::Inbox { agent: Some(as_agent), limit, message_id: None, include_seen: None }).await?;
             print_value(&v, json, |v| {
                 let mut s = String::new();
                 for m in v["messages"].as_array().cloned().unwrap_or_default() {
