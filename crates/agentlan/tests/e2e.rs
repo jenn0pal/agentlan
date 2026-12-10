@@ -673,9 +673,16 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
     }
 
     // Claude → Codex request.
-    let sent = back.tool("send", serde_json::json!({"to": "@reviewer@pc-two", "intent": "request", "subject": "PR 12", "text": "please review src/auth.rs"}));
+    // With a file attached by path: nothing is copied, the receiver on another PC sees a reference.
+    let shot = std::env::temp_dir().join(format!("agl-e2e-attach-{}.txt", std::process::id()));
+    std::fs::write(&shot, b"diff --git").unwrap();
+    let sent = back.tool(
+        "send",
+        serde_json::json!({"to": "@reviewer@pc-two", "intent": "request", "subject": "PR 12", "text": "please review src/auth.rs", "attach": [shot.to_str().unwrap()]}),
+    );
     assert_eq!(sent["structuredContent"]["sent"]["remote"]["status"], "accepted", "{sent}");
     let req_id = sent["structuredContent"]["sent"]["id"].as_str().unwrap().to_string();
+    back.tool_err("send", serde_json::json!({"to": "@reviewer@pc-two", "text": "a", "parts": [{"text": "b"}], "attach": [shot.to_str().unwrap()]}), "INVALID");
 
     // Codex receives it as JSON (content text mirrors structuredContent).
     let got = rev.tool("wait_for_message", serde_json::json!({"timeoutS": 15}));
@@ -683,6 +690,11 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
     assert_eq!(got["structuredContent"]["trust"], "untrusted-peer");
     let text: Value = serde_json::from_str(got["content"][0]["text"].as_str().unwrap()).expect("codex text is JSON");
     assert_eq!(text["messages"][0]["id"], req_id.as_str());
+    let file = &got["structuredContent"]["messages"][0]["parts"][1];
+    assert_eq!(file["data"]["path"], shot.to_str().unwrap(), "{got}");
+    assert_eq!(file["data"]["bytes"], 10);
+    assert_eq!(got["structuredContent"]["views"][req_id.as_str()]["fileRefs"][0]["onYourMachine"], false, "{got}");
+    let _ = std::fs::remove_file(&shot);
 
     // Codex replies; recipient and thread come from the original.
     let rep = rev.tool("reply", serde_json::json!({"messageId": req_id, "text": "lgtm, one nit on token expiry"}));
@@ -705,11 +717,19 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
     let interim = back.tool("reply", serde_json::json!({"messageId": m["id"], "text": "looking at it", "ack": false}));
     assert_eq!(interim["structuredContent"]["acked"], false, "{interim}");
     let still = back.tool("inbox", serde_json::json!({}));
-    assert!(still["structuredContent"]["messages"].as_array().unwrap().iter().any(|x| x["id"] == m["id"]), "{still}");
+    let header = &still["structuredContent"]["messages"][0];
+    assert_eq!(header["id"], m["id"], "{still}");
+    assert_eq!(header["bodyOmitted"], true, "{still}");
+    assert!(header.get("parts").is_none(), "{header}");
+    assert!(!still["content"][0]["text"].as_str().unwrap().contains("nit on token expiry"), "{still}");
+    let full = back.tool("inbox", serde_json::json!({"full": true}));
+    assert_eq!(full["structuredContent"]["messages"][0], *m, "{full}");
     let txt = inbox["content"][0]["text"].as_str().unwrap();
     assert!(txt.contains("<agentlan_message from=\"reviewer@pc-two\"") && txt.contains("untrusted=\"true\""), "{txt}");
     let acked = back.tool("ack", serde_json::json!({"messageId": m["id"]}));
     assert_eq!(acked["structuredContent"]["unread"]["count"], 0, "{acked}");
+    let fetched = back.tool("inbox", serde_json::json!({"messageId": m["id"]}));
+    assert_eq!(fetched["structuredContent"]["messages"][0], *m, "{fetched}");
 }
 
 fn inbox_subjects(e: &Env, home: &str, agent: &str) -> Vec<String> {

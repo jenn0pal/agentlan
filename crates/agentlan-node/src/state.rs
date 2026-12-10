@@ -1595,30 +1595,56 @@ impl NodeState {
                 Ok(Some(json!({"machines": ms, "self": {"machineId": self.cfg.machine_id, "alias": self.cfg.alias, "reported": self.reported}, "hub": self.hub_label()})))
             }
             IpcOp::Send { as_agent, draft } => self.send(conn, req.id, as_agent.as_deref(), draft),
-            IpcOp::Inbox { agent, limit, message_id } => {
+            IpcOp::Inbox { agent, limit, message_id, include_seen } => {
                 let p = self.agent_for(conn, agent.as_deref())?;
                 let limit = limit.unwrap_or(50).min(500) as i64;
-                let rows: Vec<(String, String)> = {
+                let include_seen = include_seen.unwrap_or(false) && message_id.is_none();
+                let rows: Vec<(String, String, bool)> = {
                     let (sql, arg): (&str, String) = match &message_id {
-                        Some(m) => ("SELECT i.msg_id, m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.msg_id=?2 LIMIT ?3", m.clone()),
-                        None => ("SELECT i.msg_id, m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.state!='acked' AND ?2=?2 ORDER BY (i.state!='stored'), i.rowid LIMIT ?3", String::new()),
+                        Some(m) => ("SELECT i.msg_id, m.envelope, i.state!='stored' FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.msg_id=?2 LIMIT ?3", m.clone()),
+                        None => ("SELECT i.msg_id, m.envelope, i.state!='stored' AS seen FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.state!='acked' AND ?2=?2 ORDER BY seen, i.rowid LIMIT ?3", String::new()),
                     };
                     let mut st = self.db.prepare(sql)?;
-                    st.query_map(params![p.agent_id, arg, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+                    st.query_map(params![p.agent_id, arg, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
                 };
-                let msgs: Vec<(String, Value)> = rows.into_iter().map(|(mid, env)| Ok((mid, serde_json::from_str(&env)?))).collect::<Result<_>>()?;
+                let msgs: Vec<(String, Value, bool)> =
+                    rows.into_iter().map(|(mid, env, seen)| Ok((mid, serde_json::from_str(&env)?, seen))).collect::<Result<_>>()?;
+                let mut remaining = None;
+                if include_seen && msgs.len() as i64 == limit {
+                    let (unseen, seen): (i64, i64) = self.db.query_row(
+                        "SELECT COUNT(*) FILTER (WHERE i.state='stored'), COUNT(*) FILTER (WHERE i.state!='stored')
+                         FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.state!='acked'",
+                        params![p.agent_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let shown_seen = msgs.iter().filter(|(_, _, seen)| *seen).count() as i64;
+                    let unseen = unseen - (limit - shown_seen);
+                    let seen = seen - shown_seen;
+                    if unseen > 0 || seen > 0 {
+                        remaining = Some(json!({"unseen": unseen, "seen": seen}));
+                    }
+                }
                 self.db.execute_batch("BEGIN IMMEDIATE")?;
                 let r = (|| -> Result<()> {
-                    for (mid, _) in &msgs {
-                        self.mark(&p.agent_id, mid, DeliveryState::Surfaced)?;
+                    for (mid, _, seen) in &msgs {
+                        if !seen {
+                            self.mark(&p.agent_id, mid, DeliveryState::Surfaced)?;
+                        }
                     }
                     Ok(())
                 })();
                 self.end_txn(r.is_ok())?;
                 r?;
-                let msgs: Vec<Value> = msgs.into_iter().map(|(_, v)| v).collect();
+                let (msgs, seen): (Vec<_>, Vec<_>) = msgs.into_iter().map(|(_, v, seen)| (v, seen)).unzip();
                 self.pump()?;
-                Ok(Some(json!({"agent": self.handle_of(&p), "messages": msgs, "unread": self.unread_count(&p.agent_id)?})))
+                let mut result = json!({"agent": self.handle_of(&p), "messages": msgs, "unread": self.unread_count(&p.agent_id)?});
+                if include_seen {
+                    result["seen"] = json!(seen);
+                    if let Some(remaining) = remaining {
+                        result["remaining"] = remaining;
+                    }
+                }
+                Ok(Some(result))
             }
             IpcOp::Ack { agent, message_id } => {
                 let p = self.agent_for(conn, agent.as_deref())?;
@@ -2607,21 +2633,34 @@ mod tests {
     async fn inbox_shows_new_mail_before_mail_already_read() {
         let (mut st, home) = test_state("inbox-order");
         let me = crate::add_agent(&home, "me", "dev", None, "generic", AgentMode::Interactive).unwrap().agent_id;
-        let inbox = |st: &mut NodeState, limit| {
-            let op = IpcOp::Inbox { agent: Some("me".into()), limit: Some(limit), message_id: None };
+        let inbox = |st: &mut NodeState, limit, include_seen| {
+            let op = IpcOp::Inbox { agent: Some("me".into()), limit: Some(limit), message_id: None, include_seen };
             st.ipc(0, IpcRequest { id: 1, op }).ok().flatten().unwrap()
         };
         for i in 0..3 {
             assert!(st.store_inbox(&me, &mail(&format!("msg_old{i}")), false).unwrap());
         }
-        inbox(&mut st, 3); // read, never acked
+        let legacy = inbox(&mut st, 3, None);
+        assert!(legacy.get("seen").is_none());
+        assert!(legacy.get("remaining").is_none());
         for id in ["msg_new0", "msg_new1"] {
             assert!(st.store_inbox(&me, &mail(id), false).unwrap());
         }
-        let got = inbox(&mut st, 2);
+        let got = inbox(&mut st, 1, Some(true));
+        assert_eq!(got["messages"][0]["id"], "msg_new0");
+        assert_eq!(got["seen"], json!([false]));
+        assert_eq!(got["remaining"], json!({"unseen": 1, "seen": 3}));
+        assert_eq!(inbox_state(&st, "msg_new1"), "stored");
+        assert_eq!(got["unread"], 1, "the footer agrees with what was shown");
+
+        let got = inbox(&mut st, 2, Some(true));
         let ids: Vec<&str> = got["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["msg_new0", "msg_new1"], "unread mail comes first");
-        assert_eq!(got["unread"], 0, "the footer agrees with what was shown");
+        assert_eq!(ids, ["msg_new1", "msg_old0"], "unread mail comes first");
+        assert_eq!(got["seen"], json!([false, true]), "the flags reflect state before marking");
+        assert_eq!(got["remaining"], json!({"unseen": 0, "seen": 3}));
+        assert_eq!(got["unread"], 0);
+        assert_eq!(inbox_state(&st, "msg_old0"), "surfaced");
+        assert_eq!(inbox_state(&st, "msg_new1"), "surfaced");
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -105,6 +105,9 @@ pub enum IpcOp {
         limit: Option<u32>,
         #[serde(default)]
         message_id: Option<String>,
+        /// Request pre-read seen flags alongside the envelopes and remaining-page counts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_seen: Option<bool>,
     },
     Ack {
         #[serde(default)]
