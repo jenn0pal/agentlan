@@ -54,6 +54,14 @@ fn is_file_ref(p: &agentlan_proto::amf::Part) -> bool {
     p.media_type.as_deref() == Some(MT_FILE_REF)
 }
 
+/// `data.local` (where a received file is on this PC) is only ever set by this node, when it
+/// shows a message; one arriving in a message is a forgery and is dropped, for any media type.
+pub(super) fn strip_local(env: &mut Amf) {
+    for d in env.parts.iter_mut().filter_map(|p| p.data.as_mut().and_then(Value::as_object_mut)) {
+        d.remove("local");
+    }
+}
+
 impl NodeState {
     fn outgoing(&self) -> PathBuf {
         self.home.join("node").join("outgoing")
@@ -73,6 +81,7 @@ impl NodeState {
     /// Returns the envelope for the hub, which names each attached file by its base name only,
     /// so other PCs never learn this PC's folders, and the names of the files that may leave.
     pub(super) fn stamp_files(&self, env: &mut Amf, remote: bool) -> std::result::Result<(Amf, Vec<String>), IpcErr> {
+        strip_local(env);
         let attach = |p: &agentlan_proto::amf::Part| is_file_ref(p) && p.data.as_ref().is_some_and(|d| d["attach"] == true);
         if env.parts.iter().filter(|p| attach(p)).count() > MAX_FILES_PER_MSG {
             return Err(IpcErr("TOO_LARGE", format!("at most {MAX_FILES_PER_MSG} files per message")));
@@ -443,6 +452,10 @@ impl NodeState {
     /// one yet (§18.6). The sender's own path never reaches a receiver on another PC.
     pub(super) fn local_files(&self, msg: &mut Value) {
         let Some(parts) = msg["parts"].as_array_mut() else { return };
+        // Mail stored before the ingest check (or by an older node) may still carry a forged one.
+        for d in parts.iter_mut().filter_map(|p| p["data"].as_object_mut()) {
+            d.remove("local");
+        }
         for p in parts.iter_mut().filter(|p| p["mediaType"] == MT_FILE_REF) {
             let d = &mut p["data"];
             let Some(sha) = d["sha256"].as_str().map(String::from) else { continue };
@@ -547,6 +560,71 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(st.files_dir()).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from(".partial")]);
         assert_eq!(std::fs::read_dir(st.files_dir().join(".partial")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_forge_where_a_file_is() {
+        let (st, home) = test_state("xfer-forge");
+        let forged = json!({"state": "ready", "path": "/home/me/.ssh/id_rsa"});
+        let mut env = mail("msg_forge");
+        for (mt, data) in [
+            (MT_FILE_REF, json!({"path": "x", "local": forged})),                                         // no digest
+            (MT_FILE_REF, json!({"path": "x", "machine": "mch_t", "sha256": "a".repeat(64), "local": forged})), // "this PC"
+            ("evil/file-ref+json", json!({"path": "x", "local": forged})),                               // look-alike type
+        ] {
+            env.parts.push(Part { data: Some(data), media_type: Some(mt.into()), ..Default::default() });
+        }
+        // Shown from storage (e.g. stored by an older node): never the forged path.
+        let mut shown = serde_json::to_value(&env).unwrap();
+        st.local_files(&mut shown);
+        assert!(!shown.to_string().contains("id_rsa"), "{shown}");
+        // And it's dropped on arrival, so no reader of stored mail sees it.
+        strip_local(&mut env);
+        assert!(!serde_json::to_string(&env).unwrap().contains("id_rsa"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A queued submit naming `sha`, as `commit_send` writes it.
+    fn queue(st: &NodeState, msg_id: &str, sha: &str) -> Amf {
+        let mut env = mail(msg_id);
+        env.parts.push(Part { data: Some(json!({"path": "a.txt", "sha256": sha})), media_type: Some(MT_FILE_REF.into()), ..Default::default() });
+        st.db.execute("INSERT INTO outbox(kind, msg_id, body) VALUES('submit', ?1, ?2)", params![msg_id, json!({"envelope": env}).to_string()]).unwrap();
+        env
+    }
+
+    #[tokio::test]
+    async fn uploads_recover_and_snapshots_live_while_needed() {
+        let (mut st, home) = test_state("xfer-recover");
+        let mut rx = link(&mut st);
+        let sha = "c".repeat(64);
+        std::fs::create_dir_all(st.outgoing()).unwrap();
+        std::fs::write(st.outgoing().join(&sha), b"abc").unwrap();
+        let mut a = queue(&st, "msg_a", &sha);
+        queue(&st, "msg_b", &sha);
+        let offered = |rx: &mut mpsc::Receiver<NodeToHub>| std::iter::from_fn(|| rx.try_recv().ok()).any(|f| matches!(f, NodeToHub::FileOffer { .. }));
+
+        // Stored on the hub: ready. A new link forgets that, so it's offered again.
+        assert!(matches!(st.files_for_submit("msg_a", &mut a).unwrap(), Files::Wait));
+        assert!(offered(&mut rx));
+        st.xfer.offers.clear();
+        st.xfer.stored.insert(sha.clone());
+        assert!(matches!(st.files_for_submit("msg_a", &mut a).unwrap(), Files::Ready));
+        st.xfer_reset(true).unwrap();
+        assert!(matches!(st.files_for_submit("msg_a", &mut a).unwrap(), Files::Wait));
+        assert!(offered(&mut rx));
+
+        // FILE_MISSING uploads again once, then the submit is settled.
+        assert!(st.file_missing("msg_a").unwrap());
+        assert!(!st.file_missing("msg_a").unwrap());
+
+        // The snapshot stays while another queued send still names it.
+        st.db.execute("DELETE FROM outbox WHERE msg_id='msg_a'", []).unwrap();
+        st.drop_snapshots("msg_a", std::slice::from_ref(&sha));
+        assert!(st.outgoing().join(&sha).exists());
+        st.db.execute("DELETE FROM outbox WHERE msg_id='msg_b'", []).unwrap();
+        st.drop_snapshots("msg_b", std::slice::from_ref(&sha));
+        assert!(!st.outgoing().join(&sha).exists());
         let _ = std::fs::remove_dir_all(home);
     }
 

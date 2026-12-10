@@ -846,7 +846,8 @@ impl NodeState {
                     self.settle_submit(&msg_id, RemoteResult::Rejected { code, msg })?
                 }
             }
-            HubToNode::Deliver { recipient, pair_seq, envelope } => {
+            HubToNode::Deliver { recipient, pair_seq, mut envelope } => {
+                xfer::strip_local(&mut envelope);
                 if !self.profiles.iter().any(|p| p.agent_id == recipient) {
                     self.reload_profiles();
                 }
