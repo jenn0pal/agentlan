@@ -1560,6 +1560,24 @@ fn log_shows_the_timeline() {
     assert_eq!(extra, 0, "following doesn't replay older history");
 }
 
+/// `node restart` replaces a running node with this binary, and starts one if none runs.
+#[test]
+fn node_restart_replaces_the_running_node() {
+    let mut e = Env::new();
+    e.network(&[("n1", "pc-one")]);
+    let old = e.start_node_with("n1", &[("AGENTLAN_DEV_NODE_VERSION", "0.0.1")]);
+    assert_eq!(e.status("n1")["version"], "0.0.1");
+    let out = String::from_utf8(e.run("n1", &["node", "restart"]).stdout).unwrap();
+    let me = env!("CARGO_PKG_VERSION");
+    assert!(out.contains(&format!("node restarted ({me})")), "{out}");
+    assert_eq!(e.status("n1")["version"], me, "the node now runs this binary");
+    assert!(e.kids[old].try_wait().unwrap().is_some(), "the old node process exited");
+    e.run("n1", &["node", "stop"]);
+    e.run("n1", &["node", "restart"]);
+    assert_eq!(e.status("n1")["version"], me, "restart also starts a stopped node");
+    e.run("n1", &["node", "stop"]); // the restarted node isn't one of the harness's children
+}
+
 /// After an upgrade the old node keeps running. A newer adapter restarts it on the new
 /// binary when nothing uses it, only reports it when a session does, and leaves a newer
 /// node alone.

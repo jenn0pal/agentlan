@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "agentlan"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agentlan-hub",
  "agentlan-mcp",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "agentlan-hub"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agentlan-net",
  "agentlan-proto",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "agentlan-mcp"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agentlan-node",
  "agentlan-proto",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "agentlan-net"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agentlan-proto",
  "anyhow",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "agentlan-node"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agentlan-net",
  "agentlan-proto",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "agentlan-proto"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "data-encoding",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "agentlan-store"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "rusqlite",

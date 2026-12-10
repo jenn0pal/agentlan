@@ -404,6 +404,9 @@ enum NodeCmd {
     Run,
     /// Stop the node daemon running for this home (e.g. one started by an agent's `connect`).
     Stop,
+    /// Stop the node (even while agents use it) and start it again in the background, on this
+    /// version. Agents reconnect on their next call.
+    Restart,
 }
 
 #[derive(Subcommand)]
@@ -701,16 +704,29 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             println!("✓ joined network '{}' as {alias} ({mid})\nnext: `agentlan agent add …`, then `agentlan node run`", code.net);
         }
         Cmd::Node { cmd: NodeCmd::Run } => agentlan_node::run(home).await?,
-        Cmd::Node { cmd: NodeCmd::Stop } => {
-            if !agentlan_node::is_running(home).await {
+        Cmd::Node { cmd: cmd @ (NodeCmd::Stop | NodeCmd::Restart) } => {
+            let restart = matches!(cmd, NodeCmd::Restart);
+            if agentlan_node::is_running(home).await {
+                call(home, IpcOp::Shutdown).await?;
+                if !agentlan_node::wait_stopped(home, Duration::from_secs(5)).await {
+                    bail!("the node did not stop");
+                }
+                if !restart {
+                    println!("✓ node stopped");
+                }
+            } else if !restart {
                 println!("no AgentLAN node is running for {}", home.display());
                 return Ok(());
             }
-            call(home, IpcOp::Shutdown).await?;
-            if !agentlan_node::wait_stopped(home, Duration::from_secs(5)).await {
-                bail!("the node did not stop");
+            if restart {
+                let lasting = agentlan_node::ensure_running(home).await?;
+                // Another client may have started a node in between: report the one that runs.
+                let v = call(home, IpcOp::Status).await?;
+                println!("✓ node restarted ({})", v["version"].as_str().unwrap_or("version unknown"));
+                if !lasting {
+                    println!("(it stops when this terminal session ends; run `agentlan connect` in a terminal that stays open instead)");
+                }
             }
-            println!("✓ node stopped");
         }
         Cmd::Agent { cmd } => match cmd {
             AgentCmd::Add { name, role, project, runner, mode } => {
