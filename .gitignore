@@ -7,3 +7,12 @@
 *.db
 *.db-wal
 *.db-shm
+
+# Local agent tooling (beads tickets, agent configs) stays on this PC, not in the repo
+.beads*
+.agents/
+.codex/
+.cursor/
+.claude/
+AGENTS.md
+CLAUDE.md
