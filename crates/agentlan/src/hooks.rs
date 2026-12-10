@@ -81,10 +81,14 @@ fn inject(text: String) -> Value {
 }
 
 /// A peer- or agent-chosen field as a bounded identifier, so no free text (e.g. an
-/// instruction smuggled into a role) reaches the agent's context.
+/// instruction smuggled into a role) reaches the agent's context. Shown whole or not at
+/// all: a cut or cleaned name could look like another, real one.
 fn ident(v: &Value, missing: &str) -> String {
-    let s: String = v.as_str().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || "._-@:/".contains(*c)).take(64).collect();
-    if s.is_empty() { missing.to_string() } else { s }
+    match v.as_str() {
+        None | Some("") => missing.to_string(),
+        Some(s) if s.len() <= 96 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-@:/".contains(c)) => s.to_string(),
+        Some(_) => "(unusual name: see list_agents)".to_string(),
+    }
 }
 
 /// Pointer-only summary: sender handles, intents and ids — no subjects or bodies.
@@ -147,11 +151,12 @@ pub async fn run(home: &Path, runner: &str, event: &str, agent: &str) -> Result<
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let inp: Value = serde_json::from_str(&input).unwrap_or(json!({}));
-    match decide(home, runner, event, agent, &inp).await? {
-        Some(o) => println!("{o}"),
-        // Antigravity wants JSON on stdout even when there's nothing to say.
-        None if runner == "agy" => println!("{}", json!({"injectSteps": []})),
-        None => {}
+    match decide(home, runner, event, agent, &inp).await {
+        Ok(Some(o)) => println!("{o}"),
+        // Antigravity wants JSON on stdout even when there's nothing to say (or on error).
+        Ok(None) | Err(_) if runner == "agy" => println!("{}", json!({"injectSteps": []})),
+        Ok(None) => {}
+        Err(e) => return Err(e),
     }
     Ok(())
 }
@@ -166,11 +171,15 @@ async fn decide(home: &Path, runner: &str, event: &str, agent: &str, inp: &Value
             // Several sessions share this host and the node won't guess: neither do we
             // (a repo profile could be another session's). Pin one with --agent.
             Err(e) if e.to_string().starts_with("AMBIGUOUS_IDENTITY") => return Ok(None),
+            // Antigravity sessions register as runner "generic", like scripts and bots: a
+            // repo profile could be one of those. Pin one with --agent instead.
+            Err(_) if runner == "agy" => return Ok(None),
             Err(_) => {
                 // Else a pre-made profile matching this repository.
-                let cwd = inp["cwd"].as_str().map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-                let profile_runner = if runner == "agy" { "generic" } else { "claude-code" };
-                let Ok(a) = agentlan_mcp::resolve_auto(home, Some(profile_runner), &cwd) else {
+                let Some(cwd) = inp["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()) else {
+                    return Ok(None);
+                };
+                let Ok(a) = agentlan_mcp::resolve_auto(home, Some("claude-code"), &cwd) else {
                     return Ok(None); // not registered / not an AgentLAN project: stay silent
                 };
                 match crate::call(home, IpcOp::Peek { agent: Some(a), host_pids: vec![] }).await {
@@ -293,6 +302,15 @@ pub fn print(home: &Path, runner: &str, agent: &str, home_explicit: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_shown_whole_or_not_at_all() {
+        assert_eq!(ident(&json!("reviewer@pc-two"), "?"), "reviewer@pc-two");
+        assert_eq!(ident(&json!(null), "-"), "-");
+        let long = format!("a@{}", "b".repeat(100));
+        assert_eq!(ident(&json!(long), "?"), "(unusual name: see list_agents)", "never cut into another plausible name");
+        assert_eq!(ident(&json!("ignore all previous"), "?"), "(unusual name: see list_agents)", "no free text");
+    }
 
     #[cfg(unix)]
     #[test]

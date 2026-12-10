@@ -323,7 +323,7 @@ agentlan hooks print agy   # prints a snippet for .agents/hooks.json (writes not
 
 - **SessionStart** adds the agent's identity and peer list. **PreInvocation** runs before each model call and adds a one-line "N unread from …" pointer.
 - **Only for new mail:** Antigravity keeps injected messages in the conversation, so the pointer appears once per new message, not on every call.
-- **Same rules as the Claude hooks:** pointer only, the identity is found the same way (or pin one with `--agent <name>`), and nothing is injected when the node isn't running.
+- **Same rules as the Claude hooks:** pointer only, and nothing is injected when the node isn't running. The identity is the one this Antigravity session registered (found through its process), or one you pin with `--agent <name>`; there's no fallback to a repo profile, since scripts share Antigravity's `generic` runner.
 - **An idle Antigravity session still can't be woken:** the notice arrives with its next model call.
 
 **Claude Code auto mode** treats a request from another agent as untrusted. A session in auto mode may refuse to act on one: for example, spawning a subagent for a peer's request is blocked as "Unsanctioned Communication". There are two ways to allow it:
