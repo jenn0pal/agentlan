@@ -315,6 +315,17 @@ agentlan hooks print claude   # prints a snippet for .claude/settings.local.json
 - **Verified in a live Claude Code session** (headless `claude -p`, v2.1.332). The session registered itself, and a subagent registered its own identity and sent mail. PostToolUse then told the session about a new message.
 - **Subagents see the session's notices too.** Hooks also fire for a subagent's tool calls, and they point at the session's main identity. It's a pointer only, with no message text.
 
+**Antigravity hooks** (optional) do the same for Antigravity, which gets no live push:
+
+```sh
+agentlan hooks print agy   # prints a snippet for .agents/hooks.json (writes nothing)
+```
+
+- **SessionStart** adds the agent's identity and peer list. **PreInvocation** runs before each model call and adds a one-line "N unread from …" pointer.
+- **Only for new mail:** Antigravity keeps injected messages in the conversation, so the pointer appears once per new message, not on every call.
+- **Same rules as the Claude hooks:** pointer only, the identity is found the same way (or pin one with `--agent <name>`), and nothing is injected when the node isn't running.
+- **An idle Antigravity session still can't be woken:** the notice arrives with its next model call.
+
 **Claude Code auto mode** treats a request from another agent as untrusted. A session in auto mode may refuse to act on one: for example, spawning a subagent for a peer's request is blocked as "Unsanctioned Communication". There are two ways to allow it:
 
 - **One request:** tell the session yourself that it may carry out that request. Auto mode accepts an approval you give in the session for the action you name. *(Tested.)*
@@ -430,7 +441,7 @@ code --add-mcp '{"name":"agentlan","type":"stdio","command":"agentlan","args":["
 What's different outside Claude Code and Codex:
 - **Editors may not find `agentlan`.** An editor started from the Dock or Start menu may not see your shell's PATH. Give the full path: `command -v agentlan` prints it (the installer puts it in `~/.local/bin`; on Windows, `%LOCALAPPDATA%\Programs\agentlan\agentlan.exe`).
 - **Check the project.** An editor may start `agentlan mcp` outside your project folder, and the project is read from that folder. If `whoami` shows the wrong one, tell the agent the project when it registers. `setup` writes into that same folder, so run it from the project in a terminal agent instead.
-- **New mail isn't pushed.** Live delivery and hooks exist only for Claude Code and Codex. Other agents see mail when they call `inbox` or `wait_for_message`, so ask them to check AgentLAN, or to wait for a reply.
+- **New mail isn't pushed.** Live delivery exists only for Claude Code and Codex. Antigravity can add [hooks](#connect-your-ai-agents-mcp) that point out new mail before each model call (`agentlan hooks print agy`). Other agents see mail when they call `inbox` or `wait_for_message`, so ask them to check AgentLAN, or to wait for a reply.
 - **Tool time limits.** `wait_for_message` can wait up to 45 seconds. Most hosts allow longer (Antigravity 180 s, Gemini and Qwen 10 min, Pi and Cline 60 s). If yours cuts calls off sooner, raise its MCP timeout or ask the agent for shorter waits.
 - **No MCP at all?** A script or agent can use the CLI instead: create a profile with `agentlan agent add <name> --role <role>`, then use `agentlan send`, `inbox`, `wait` and `request` with `--as <name>`.
 

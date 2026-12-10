@@ -1,10 +1,15 @@
-//! Claude Code hooks: tell the agent who it is, who its peers are and that mail is
-//! waiting, using pointers only (never peer-written text). Hooks must never break the
-//! user's session, so any failure (e.g. node not running) produces no output.
+//! Agent hooks: tell the agent who it is, who its peers are and that mail is waiting,
+//! using pointers only (never peer-written text). Hooks must never break the user's
+//! session, so any failure (e.g. node not running) produces no notice.
 //!
+//! Claude Code:
 //! - session-start / user-prompt-submit / post-tool-use: passive context
 //!   (`hookSpecificOutput.additionalContext`).
 //! - stop: only for *worker* profiles (decision #3), with its own continuation budget.
+//!
+//! Antigravity (`agy`), which has no live push: session-start and pre-invocation (before
+//! each model call) inject a system message. Injected steps stay in the conversation, so
+//! pre-invocation speaks only when new mail arrived. Its stdout must always be JSON.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,9 +30,18 @@ struct HookState {
     stop_blocks: u32,
 }
 
-fn state_path(home: &Path, session: &str) -> PathBuf {
+/// The hook runner a CLI name stands for: "claude" or "agy" (Antigravity).
+pub fn runner(name: &str) -> Result<&'static str> {
+    match name {
+        "claude" | "claude-code" => Ok("claude"),
+        "agy" | "antigravity" => Ok("agy"),
+        _ => bail!("hooks exist for Claude Code (runner 'claude') and Antigravity (runner 'agy'), not '{name}'"),
+    }
+}
+
+fn state_path(home: &Path, runner: &str, session: &str) -> PathBuf {
     let safe: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(80).collect();
-    agentlan_node::node_dir(home).join("hooks").join(format!("claude-{}.json", if safe.is_empty() { "default" } else { &safe }))
+    agentlan_node::node_dir(home).join("hooks").join(format!("{runner}-{}.json", if safe.is_empty() { "default" } else { &safe }))
 }
 
 fn load(p: &Path) -> HookState {
@@ -58,6 +72,12 @@ fn lock_session(p: &Path) -> Option<std::fs::File> {
 
 fn ctx(event: &str, text: String) -> Value {
     json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+}
+
+/// Antigravity: one system message added to the conversation (no `metadata`: a reported
+/// Antigravity bug drops the hook's whole output when it's set).
+fn inject(text: String) -> Value {
+    json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
 }
 
 /// Pointer-only summary: sender handles, intents and ids — no subjects or bodies.
@@ -115,15 +135,25 @@ fn session_start(peek: &Value) -> String {
     s
 }
 
-/// `agentlan hook claude <event> --agent <name|auto>` — reads the hook JSON on stdin.
-pub async fn run(home: &Path, event: &str, agent: &str) -> Result<()> {
-    let known = ["session-start", "user-prompt-submit", "post-tool-use", "stop"];
+/// `agentlan hook <claude|agy> <event> --agent <name|auto>` — reads the hook JSON on stdin.
+pub async fn run(home: &Path, runner: &str, event: &str, agent: &str) -> Result<()> {
+    let known: &[&str] = if runner == "agy" { &["session-start", "pre-invocation"] } else { &["session-start", "user-prompt-submit", "post-tool-use", "stop"] };
     if !known.contains(&event) {
-        bail!("unknown hook event '{event}' (expected one of: {})", known.join(", "));
+        bail!("unknown {runner} hook event '{event}' (expected one of: {})", known.join(", "));
     }
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let inp: Value = serde_json::from_str(&input).unwrap_or(json!({}));
+    match decide(home, runner, event, agent, &inp).await? {
+        Some(o) => println!("{o}"),
+        // Antigravity wants JSON on stdout even when there's nothing to say.
+        None if runner == "agy" => println!("{}", json!({"injectSteps": []})),
+        None => {}
+    }
+    Ok(())
+}
+
+async fn decide(home: &Path, runner: &str, event: &str, agent: &str, inp: &Value) -> Result<Option<Value>> {
     let peek = if agent == "auto" {
         // The identity this Claude session registered through the agentlan MCP tools: the
         // adapter recorded its parent (the Claude process), which is also our ancestor.
@@ -133,25 +163,26 @@ pub async fn run(home: &Path, event: &str, agent: &str) -> Result<()> {
             Err(_) => {
                 // Else a pre-made profile matching this repository.
                 let cwd = inp["cwd"].as_str().map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-                let Ok(a) = agentlan_mcp::resolve_auto(home, Some("claude-code"), &cwd) else {
-                    return Ok(()); // not registered / not an AgentLAN project: stay silent
+                let profile_runner = if runner == "agy" { "generic" } else { "claude-code" };
+                let Ok(a) = agentlan_mcp::resolve_auto(home, Some(profile_runner), &cwd) else {
+                    return Ok(None); // not registered / not an AgentLAN project: stay silent
                 };
                 match crate::call(home, IpcOp::Peek { agent: Some(a), host_pids: vec![] }).await {
                     Ok(p) => p,
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(None),
                 }
             }
         }
     } else {
         match crate::call(home, IpcOp::Peek { agent: Some(agent.to_string()), host_pids: vec![] }).await {
             Ok(p) => p,
-            Err(_) => return Ok(()), // node not running: never disturb the session
+            Err(_) => return Ok(None), // node not running: never disturb the session
         }
     };
-    let session = inp["session_id"].as_str().unwrap_or("default");
-    let sp = state_path(home, session);
+    let session = inp["session_id"].as_str().or(inp["conversationId"].as_str()).unwrap_or("default");
+    let sp = state_path(home, runner, session);
     let Some(_lock) = lock_session(&sp) else {
-        return Ok(()); // can't lock: stay silent rather than risk a wrong budget
+        return Ok(None); // can't lock: stay silent rather than risk a wrong budget
     };
     let mut st = load(&sp);
     let unread = peek["unread"].as_i64().unwrap_or(0);
@@ -159,6 +190,14 @@ pub async fn run(home: &Path, event: &str, agent: &str) -> Result<()> {
     let fresh = ids.iter().any(|i| !st.notified.contains(i));
 
     let out = match event {
+        "session-start" if runner == "agy" => {
+            st.notified.extend(ids.iter().cloned());
+            Some(inject(session_start(&peek)))
+        }
+        "pre-invocation" if unread > 0 && fresh => {
+            st.notified.extend(ids.iter().cloned());
+            Some(inject(pointer(&peek)))
+        }
         "session-start" => {
             st.notified.extend(ids.iter().cloned());
             Some(ctx("SessionStart", session_start(&peek)))
@@ -198,10 +237,7 @@ pub async fn run(home: &Path, event: &str, agent: &str) -> Result<()> {
         st.notified.drain(..len - 200);
     }
     save(&sp, &st);
-    if let Some(o) = out {
-        println!("{o}");
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// POSIX single-quote a string (an embedded `'` becomes `'\''`).
@@ -209,19 +245,26 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-fn hook_cmd(exe: &str, home: Option<&Path>, ev: &str, agent: &str) -> String {
+fn hook_cmd(exe: &str, home: Option<&Path>, runner: &str, ev: &str, agent: &str) -> String {
     let home_arg = home.map(|h| format!(" --home {}", sh_quote(&h.to_string_lossy()))).unwrap_or_default();
-    format!("{}{home_arg} hook claude {ev} --agent {}", sh_quote(exe), sh_quote(agent))
+    format!("{}{home_arg} hook {runner} {ev} --agent {}", sh_quote(exe), sh_quote(agent))
 }
 
-/// `agentlan hooks print claude --agent X` — print a settings snippet; never writes files.
+/// `agentlan hooks print <claude|agy> --agent X` — print a settings snippet; never writes files.
 pub fn print(home: &Path, runner: &str, agent: &str, home_explicit: bool) -> Result<()> {
-    if runner != "claude" && runner != "claude-code" {
-        bail!("only Claude Code hooks are supported (runner 'claude')");
-    }
+    let runner = self::runner(runner)?;
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let home_arg = home_explicit.then_some(home);
-    let cmd = |ev: &str| hook_cmd(&exe, home_arg, ev, agent);
+    let cmd = |ev: &str| hook_cmd(&exe, home_arg, runner, ev, agent);
+    if runner == "agy" {
+        let hooks = json!({"agentlan": {
+            "SessionStart": [{"type": "command", "command": cmd("session-start")}],
+            "PreInvocation": [{"type": "command", "command": cmd("pre-invocation")}],
+        }});
+        eprintln!("# Add this to .agents/hooks.json in the project (or ~/.gemini/config/hooks.json for every project).");
+        println!("{}", serde_json::to_string_pretty(&hooks)?);
+        return Ok(());
+    }
     let worker = agent != "auto"
         && agentlan_node::load_profiles(home)?.agents.iter().any(|p| p.name == agent && p.mode == agentlan_proto::records::AgentMode::Worker);
     let mut hooks = json!({
@@ -248,7 +291,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn hook_command_survives_an_apostrophe_in_paths() {
-        let cmd = hook_cmd("/opt/o'neil/agentlan", Some(Path::new("/Users/o'neil/a b")), "stop", "we ird;x");
+        let cmd = hook_cmd("/opt/o'neil/agentlan", Some(Path::new("/Users/o'neil/a b")), "claude", "stop", "we ird;x");
         let out = std::process::Command::new("sh").arg("-c").arg(format!("printf '%s|' {}", cmd.replace(" hook claude ", " "))).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "/opt/o'neil/agentlan|--home|/Users/o'neil/a b|stop|--agent|we ird;x|");
     }
