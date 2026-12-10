@@ -168,11 +168,11 @@ impl NodeClient {
                                 } else {
                                     Err(r.error.unwrap_or(IpcError { code: "ERROR".into(), msg: "unknown".into() }))
                                 };
-                                // The caller gave up (e.g. the MCP request was cancelled) but a
-                                // message was already handed over: put it back as unseen.
+                                // The caller gave up (e.g. the MCP request was cancelled) but
+                                // messages were already handed over: put them back as unseen.
                                 if let Err(Ok(v)) = tx.send(res) {
-                                    if let Some(mid) = v["message"]["id"].as_str() {
-                                        let op = IpcRequest { id: 0, op: IpcOp::Unsurface { agent: None, message_id: mid.to_string() } };
+                                    for mid in handed_over(&v) {
+                                        let op = IpcRequest { id: 0, op: IpcOp::Unsurface { agent: None, message_id: mid } };
                                         if let Ok(mut line) = serde_json::to_vec(&op) {
                                             line.push(b'\n');
                                             let _ = write_line(&stream, &wlock, &line).await;
@@ -332,5 +332,29 @@ impl NodeClient {
             guard.as_ref().unwrap().clone()
         };
         self.raw_id(&live, id, op).await.map_err(|e| CallError { code: e.code, msg: e.msg })
+    }
+}
+
+/// Mail a reply marked seen: a wait's one message, or the rows an inbox listing just marked
+/// (its `seen` flags are the state before marking).
+fn handed_over(v: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = v["message"]["id"].as_str().map(String::from).into_iter().collect();
+    if let (Some(ms), Some(seen)) = (v["messages"].as_array(), v["seen"].as_array()) {
+        ids.extend(ms.iter().zip(seen).filter(|(_, s)| **s == false).filter_map(|(m, _)| m["id"].as_str().map(String::from)));
+    }
+    ids
+}
+
+#[cfg(test)]
+mod handed_over_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_dropped_listing_returns_only_the_rows_it_just_marked() {
+        assert_eq!(handed_over(&json!({"message": {"id": "msg_w"}})), ["msg_w"]);
+        let v = json!({"messages": [{"id": "msg_new"}, {"id": "msg_old"}], "seen": [false, true]});
+        assert_eq!(handed_over(&v), ["msg_new"]);
+        assert!(handed_over(&json!({"messages": [{"id": "msg_x"}]})).is_empty(), "an older node sends no flags");
     }
 }

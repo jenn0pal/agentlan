@@ -1039,7 +1039,7 @@ impl Adapter {
                 let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n.clamp(1, 100) as u32);
                 let message_id = arg(&args, "messageId").map(String::from);
                 let full = matches!(args.get("full"), Some(Value::Bool(true))) || arg(&args, "full").is_some_and(|s| s.eq_ignore_ascii_case("true"));
-                let first = message_id.is_none() && !self.inbox_listed.swap(true, std::sync::atomic::Ordering::SeqCst);
+                let first = message_id.is_none() && !self.inbox_listed.load(std::sync::atomic::Ordering::SeqCst);
                 let listing = message_id.is_none();
                 let compact = listing && !full && !first;
                 let mut v = call!(IpcOp::Inbox { agent: None, limit: Some(limit.unwrap_or(20)), message_id, include_seen: listing.then_some(true) });
@@ -1073,6 +1073,10 @@ impl Adapter {
                 let out = self.result(text, result, &unread);
                 if !ct.is_cancelled() {
                     guards.into_iter().for_each(SeenGuard::disarm);
+                    // Only a listing that reached the host counts as the session's full read.
+                    if first {
+                        self.inbox_listed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
                 out
             }
