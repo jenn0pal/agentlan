@@ -1575,7 +1575,9 @@ fn outdated_node_is_restarted_only_when_idle() {
     }
 
     // 2. Older, but a session is attached: left running and reported.
-    let old2 = e.start_node_with("n1", &[("AGENTLAN_DEV_NODE_VERSION", "0.0.1")]);
+    // Slow to exit after it stops: an agent must still not reach it (its call failed with
+    // "connection to the node closed" when `node stop` returned before its clients were cut off).
+    let old2 = e.start_node_with("n1", &[("AGENTLAN_DEV_NODE_VERSION", "0.0.1"), ("AGENTLAN_DEV_EXIT_DELAY_MS", "1500")]);
     let _bot = e.stream("n1", &["attach", "ci-bot", "--json"]);
     wait_until("ci-bot attached", T, || e.status("n1")["sessions"].as_array().is_some_and(|a| a.len() == 1));
     let bi = e.kids.len();

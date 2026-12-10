@@ -450,10 +450,7 @@ pub async fn refresh_outdated(home: &Path) -> NodeCheck {
     if r["stopping"] != true {
         return outdated;
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while is_running(home).await && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_stopped(home, Duration::from_secs(5)).await;
     if let Err(e) = ensure_running(home).await {
         tracing::warn!("node: stopped the outdated node ({running}) but couldn't start it again: {e:#}");
         return NodeCheck::Failed { from: running, error: format!("{e:#}") };
@@ -724,6 +721,22 @@ pub fn machine_info(share_hardware: bool) -> MachineReported {
     r
 }
 
+/// Wait until this home's node has let go of node.lock. It does that only after closing every
+/// client connection, so no session is left talking to a node that's going away. Not just
+/// "IPC stopped answering": the old process may still be exiting then. False after `within`.
+pub async fn wait_stopped(home: &Path, within: Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        if lock_file(&node_dir(home).join("node.lock")).is_ok() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn lock_file(path: &Path) -> Result<std::fs::File> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     f.try_lock().map_err(|e| anyhow::anyhow!("{} is locked: {e}", path.display()))?;
@@ -783,14 +796,14 @@ pub async fn run_opts(home: &Path, opts: RunOpts) -> Result<()> {
     let link = tokio::spawn(link::run(cfg, key, cmd_tx.clone(), ctl_rx, env_ms("AGENTLAN_BACKOFF_MAX_MS", 30_000)));
     // `agentlan node stop` ends only the node: when it shares a process with the server
     // (`agentlan up`), the server keeps running.
-    let r = tokio::select! {
-        r = ipc::serve(listener, cmd_tx) => r,
-        _ = stop_rx => {
-            info!("node: stopped");
-            Ok(())
-        }
-    };
+    let r = ipc::serve(listener, cmd_tx, stop_rx).await;
+    info!("node: stopped");
     tick.abort();
     link.abort();
+    drop(_lock);
+    // Tests: a node whose process is slow to exit after it stopped (the e2e update test).
+    if let Some(ms) = std::env::var("AGENTLAN_DEV_EXIT_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
     r
 }
