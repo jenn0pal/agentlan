@@ -682,6 +682,7 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
     );
     assert_eq!(sent["structuredContent"]["sent"]["remote"]["status"], "accepted", "{sent}");
     let req_id = sent["structuredContent"]["sent"]["id"].as_str().unwrap().to_string();
+    back.tool_err("send", serde_json::json!({"to": "@reviewer@pc-two", "text": "a", "parts": [{"text": "b"}], "attach": [shot.to_str().unwrap()]}), "INVALID");
 
     // Codex receives it as JSON (content text mirrors structuredContent).
     let got = rev.tool("wait_for_message", serde_json::json!({"timeoutS": 15}));

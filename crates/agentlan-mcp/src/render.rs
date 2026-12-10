@@ -157,7 +157,11 @@ pub fn offline_note(n: usize) -> String {
 pub fn strip_raw(m: &mut Value) {
     for p in m.get_mut("parts").and_then(|p| p.as_array_mut()).into_iter().flatten() {
         if let Some(raw) = p.as_object_mut().and_then(|o| o.remove("raw")) {
-            p["bytes"] = json!(raw.as_str().map_or(0, |s| s.trim_end_matches('=').len() * 3 / 4));
+            let s = raw.as_str().unwrap_or_default();
+            let body = s.trim_end_matches('=');
+            let valid = s.len() % 4 == 0 && s.len() - body.len() <= 2 && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+            // AMF checks only a raw part's length, so a malformed one reports its encoded size.
+            if valid { p["bytes"] = json!(body.len() * 3 / 4) } else { p["encodedBytes"] = json!(s.len()) }
         }
     }
 }
@@ -275,17 +279,27 @@ pub fn inbox(mut msgs: Vec<Value>, seen: Option<&[Value]>, runner: Runner, my_ma
         }
         text.push_str("Already seen (untrusted peer headers). If a body isn't in your context any more, call inbox(messageId) or inbox(full: true).");
         for m in headers {
-            let from = m["from"]["handle"].as_str().unwrap_or_else(|| s(&m["from"], "agent"));
-            text.push_str(&format!("\n• {} · {} · {} · {} · {}", m["id"], json!(from), m["intent"], m["createdAt"], m["subject"]));
-            msgs.push(json!({
-                "id": m["id"],
-                "from": from,
-                "intent": m["intent"],
-                "subject": m["subject"],
-                "createdAt": m["createdAt"],
-                "seen": true,
-                "bodyOmitted": true,
-            }));
+            let mut from = serde_json::Map::new();
+            for k in ["handle", "agent"] {
+                if let Some(v) = m["from"].get(k).filter(|v| !v.is_null()) {
+                    from.insert(k.into(), v.clone());
+                }
+            }
+            let mut h = serde_json::Map::new();
+            h.insert("id".into(), m["id"].clone());
+            h.insert("from".into(), Value::Object(from.clone()));
+            for k in ["intent", "subject", "createdAt"] {
+                if let Some(v) = m.get(k).filter(|v| !v.is_null()) {
+                    h.insert(k.into(), v.clone());
+                }
+            }
+            // JSON-quoted so a peer's subject can't add lines of its own.
+            let who = from.get("handle").or(from.get("agent")).cloned().unwrap_or(Value::Null);
+            let line: Vec<String> = [&h["id"], &who, &m["intent"], &m["createdAt"], &m["subject"]].iter().filter(|v| !v.is_null()).map(|v| v.to_string()).collect();
+            text.push_str(&format!("\n• {}", line.join(" · ")));
+            h.insert("seen".into(), json!(true));
+            h.insert("bodyOmitted".into(), json!(true));
+            msgs.push(Value::Object(h));
         }
     }
     (text, msgs, views)
@@ -362,6 +376,9 @@ mod tests {
         strip_raw(&mut m);
         assert_eq!(m["parts"][1], json!({"bytes":4,"mediaType":"image/png","filename":"a.png"}));
         assert_eq!(m["parts"][0]["text"], "see pic");
+        let mut bad = json!({"parts":[{"raw":"not base64!"}]});
+        strip_raw(&mut bad);
+        assert_eq!(bad["parts"][0], json!({"encodedBytes":11}));
     }
 
     #[test]
@@ -370,10 +387,10 @@ mod tests {
                        "parts":[{"mediaType":"text/markdown","text":"full body"}]});
         let (text, msgs, views) = inbox(vec![m.clone()], Some(&[json!(true)]), Runner::Generic, "mch_X");
         assert_eq!(msgs, vec![json!({
-            "id":"msg_1", "from":"a@pc", "intent":"chat", "subject":"subject", "createdAt":null, "seen":true, "bodyOmitted":true,
+            "id":"msg_1", "from":{"handle":"a@pc"}, "intent":"chat", "subject":"subject", "seen":true, "bodyOmitted":true,
         })]);
         assert_eq!(views, json!({}));
-        assert!(text.contains("untrusted peer headers") && text.contains("msg_1") && !text.contains("full body"), "{text}");
+        assert!(text.contains("untrusted peer headers") && text.contains("msg_1") && !text.contains("full body") && !text.contains("null"), "{text}");
 
         let (text, msgs, _) = inbox(vec![m.clone()], None, Runner::Generic, "mch_X");
         assert_eq!(msgs, vec![m]);

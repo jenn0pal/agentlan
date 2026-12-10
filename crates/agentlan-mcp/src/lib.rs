@@ -800,7 +800,12 @@ impl Adapter {
                     None => json!({"count": null}),
                 };
                 return if name == "list_agents" {
-                    let agents: Vec<Value> = v["agents"].as_array().into_iter().flatten().map(render::slim_agent).collect();
+                    // Unlike the startup list, keep the id: callers find agents here and send to agt_….
+                    let agents: Vec<Value> = v["agents"].as_array().into_iter().flatten().map(|e| {
+                        let mut s = render::slim_agent(e);
+                        s["agentId"] = e["agentId"].clone();
+                        s
+                    }).collect();
                     self.result(render::agents(&v), json!({"agents": agents, "hub": v["hub"], "unread": unread}), &unread)
                 } else {
                     self.result(render::machines(&v), json!({"machines": v["machines"], "hub": v["hub"], "unread": unread}), &unread)
@@ -891,6 +896,9 @@ impl Adapter {
                     Some(_) => return self.error("INVALID", "attach must be a list of absolute file paths"),
                 };
                 if !attach.is_empty() {
+                    if parts.is_some() && text.is_some() {
+                        return self.error("INVALID", "give text or parts, not both");
+                    }
                     let machine = call!(IpcOp::Whoami)["machineId"].as_str().unwrap_or_default().to_string();
                     // `text` becomes the first part so the files can go beside it.
                     let mut list = match parts.take() {
@@ -1032,8 +1040,20 @@ impl Adapter {
                 let message_id = arg(&args, "messageId").map(String::from);
                 let full = matches!(args.get("full"), Some(Value::Bool(true))) || arg(&args, "full").is_some_and(|s| s.eq_ignore_ascii_case("true"));
                 let first = message_id.is_none() && !self.inbox_listed.swap(true, std::sync::atomic::Ordering::SeqCst);
-                let compact = message_id.is_none() && !full && !first;
-                let mut v = call!(IpcOp::Inbox { agent: None, limit: Some(limit.unwrap_or(20)), message_id, include_seen: compact.then_some(true) });
+                let listing = message_id.is_none();
+                let compact = listing && !full && !first;
+                let mut v = call!(IpcOp::Inbox { agent: None, limit: Some(limit.unwrap_or(20)), message_id, include_seen: listing.then_some(true) });
+                // Mail this call just marked seen goes back to unseen if the result never reaches
+                // the host (cancelled), so a later listing doesn't show only its header.
+                let flags: Vec<bool> = v["seen"].as_array().into_iter().flatten().map(|f| f == true).collect();
+                let guards: Vec<SeenGuard> = v["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .zip(&flags)
+                    .filter(|(_, seen)| !**seen)
+                    .map(|(m, _)| SeenGuard::new(&client, m["id"].as_str()))
+                    .collect();
                 let me = client.call(IpcOp::Whoami).await.ok();
                 let unread = me.as_ref().map(|w| json!({"count": w["unread"], "latest": w["unreadLatest"]})).unwrap_or(json!({"count": null}));
                 let my_machine = me.as_ref().and_then(|w| w["machineId"].as_str().map(String::from)).unwrap_or_default();
@@ -1046,11 +1066,15 @@ impl Adapter {
                 let seen = v["seen"].as_array().filter(|flags| compact && flags.len() == msgs.len());
                 let (mut text, msgs, views) = render::inbox(msgs, seen.map(Vec::as_slice), self.rn(), &my_machine);
                 let mut result = json!({"messages": msgs, "views": views, "trust": "untrusted-peer", "unread": unread});
-                if seen.is_some() && let Some(remaining) = v.get("remaining") {
+                if let Some(remaining) = v.get("remaining") {
                     text.push_str(&format!("\n\nMore open messages · {} unseen · {} already seen.", remaining["unseen"], remaining["seen"]));
                     result["remaining"] = remaining.clone();
                 }
-                self.result(text, result, &unread)
+                let out = self.result(text, result, &unread);
+                if !ct.is_cancelled() {
+                    guards.into_iter().for_each(SeenGuard::disarm);
+                }
+                out
             }
             "wait_for_message" => {
                 let t = args.get("timeoutS").and_then(|v| v.as_u64()).unwrap_or(30).clamp(1, MAX_WAIT_S);
