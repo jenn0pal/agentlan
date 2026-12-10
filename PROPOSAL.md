@@ -1387,3 +1387,159 @@ Before this, nothing was ever deleted: every identity a session or subagent regi
   - Deliveries to a removed agent are not cascaded; they age out with their messages. In the server's log, such an old delivery shows the raw `agt_…` id.
 - **Reviews:** the advisor and Codex found the quiet-session-across-a-restart case, the name-reuse order on resync, queued mail from a removed sender, waits on an expiring agent, a half-done removal, and old messages read today; all fixed. User-made profiles became `pinned`.
 - **Tests:** unit tests for trimming on both sides, removal on resync (including a new agent reusing a removed name) and silent PCs; an end-to-end test across two PCs: dry run, refusing a live agent, prune, `rm` of user-made profiles, the other PC and a fresh snapshot forgetting them, mail to a removed agent refused, expiry on its own, and a quiet session's agent surviving a node restart (this part fails without the hourly re-stamp).
+
+## 18. File transfer between PCs (design)
+
+**Problem:** an agent can attach a file only by path (`send` with `attach: ["<path>"]` makes a `file-ref` part). That works when the receiver is on the same PC, because it opens the path itself. On another PC the path points at a disk it doesn't have. The only other options today are a git ref, a URL, or a `raw` part of at most 64 KiB, which is smaller than most screenshots, and agents never see `raw` bytes anyway (they're shown as `{mediaType, filename, bytes}`).
+
+**Goal (v1):** the same `attach` works for a receiver on any PC. The receiver's agent gets a **local path** and opens the file only if it needs it, with its own file or image tool. The model never sees file bytes in a message. Nothing new for the user beyond `attach`.
+
+### 18.1 Flow
+1. **Send.** An agent calls `send` (or `request`/`reply`) with `attach: ["/abs/path/shot.png"]`. The sender's node, the trusted hop:
+   - **opens the file once** and works only from that open handle: the handle must be a regular file, and its resolved location (after links) must be outside AgentLAN's own data folder, where the machine and hub keys live;
+   - **only if the send can leave this PC** (step 2), copies it from **that same handle** into `<home>/node/outgoing/<sha256>`, stopping with `TOO_LARGE` as soon as the copy passes the size limit (§18.5). A link swapped between the check and the copy can't change what is read, a link into AgentLAN's data is caught, and a later edit or delete can't change what the other PCs get. A direct send to an agent on this PC makes no copy (step 6);
+   - stamps the part: `data: {machine, bytes, sha256, contentType}`, `filename` = the base name. `sha256` is there only when a copy was made. `contentType` is guessed from the extension. The fields are additive (AMF 1.x); older readers ignore them.
+   - **The source path stays on this PC.** Local recipients get an envelope with the full `path` (step 6). The envelope sent to the hub carries only the base name in `path`, so older readers still show a name and no receiver on another PC learns the sender's folders.
+   - A problem with the file fails the send at once, with a clear error. Nothing is queued.
+2. **Upload, only if the message can leave this PC.** Any target except a direct send to a local agent may have remote recipients. The node uploads each file to the hub (§18.3) **before** it submits the message, from its outbox, so it waits with the message while the hub is down. The hub answers an offer from **this PC's own uploads only**:
+   - if this PC already uploaded that whole file, it isn't sent again;
+   - otherwise it asks for the whole file from the start, even if another PC uploaded the same bytes, so an offer never reveals whether anyone else has a file.
+
+   Keeping one copy on disk per hash is a storage detail. Who may use a file is tracked per PC (steps 3 and §18.3).
+3. **Submit.** The hub accepts a message whose `file-ref` parts carry a `sha256` only if it holds that complete file, uploaded by the same PC. Otherwise it answers `Rejected{FILE_MISSING}`, and the node uploads again. **A message never arrives before its file.**
+4. **Deliver.** Mail is not delayed. The receiving node stores the message as today, then fetches each file once per PC (§18.3), however many local agents got it. It verifies `sha256` and saves the file as `<home>/node/files/<sha256>.<ext>` (§18.4).
+5. **Read.** The agent's view of a file part (§18.6) shows the local path once the file is there.
+6. **Same PC:** no transfer and no copy. The receiver gets the sender's original path, as in the first version of `attach`. **Local delivery always keeps the live path**, also in a mixed send: only the remote leg uses the copy.
+
+### 18.2 Why through the hub
+- **No new connections.** Nodes only connect out to the hub, and only the hub PC has a firewall rule (§2.3). Direct PC-to-PC would need a rule on every PC, plus NAT and VPN handling.
+- **Store and forward, like mail.** The hub keeps the file until the message expires, so it arrives even when the sender's laptop is asleep or off. If the sender kept serving it, the file would be lost whenever that PC is off.
+- **Same trust.** It reuses the authenticated Noise link, enrolment and `hub revoke`. The hub already stores message bodies for remote delivery, so storing attached files there doesn't widen what it sees.
+- **Cost:** the bytes cross the network twice, via the hub PC. That's fine on a LAN with the limits in §18.5.
+
+### 18.3 Wire frames
+Binary data travels inside the existing JSON frames as base64, in **chunks of 256 KiB** (about 342 KiB once encoded, well under the 1 MiB frame limit). Every transfer is **pulled one chunk at a time**:
+- the hub's queue to each PC counts frames (1,024), not bytes, so pushing a whole file could queue hundreds of MiB;
+- messages and presence frames still get through between chunks.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| node → hub | `FileOffer{sha256, size}` | "I want to upload this." |
+| hub → node | `FileWant{sha256, offset}` | "Send from `offset`." `offset == size` means this PC already uploaded it. A partial upload lives only as long as its connection: if the connection ends or either side restarts, it's discarded, and the next offer starts at zero. Files are at most 25 MiB on a LAN, so resuming isn't worth the bookkeeping. |
+| node → hub | `FileChunk{sha256, offset, data}` | One chunk, base64. |
+| hub → node | `FileStored{sha256}` | The hub has the whole file and checked its hash. |
+| node → hub | `FileWant{sha256, offset}` | Download: "send me from `offset`." |
+| hub → node | `FileChunk{sha256, offset, data, size}` | One chunk of a download. |
+| either | `FileError{sha256, code, msg}` | `TOO_LARGE`, `QUOTA`, `HASH_MISMATCH`, `NOT_FOUND`, `NOT_ALLOWED`. |
+
+- **Who may download:** the hub serves a file only to a PC that has a delivery of an unexpired message referencing it (or that uploaded it). Anything else gets `NOT_ALLOWED`.
+- **Only attached files can move.**
+  - Only the sender's own node reads a path, once, when its own agent sends (§18.1 step 1).
+  - After that it serves bytes only from its snapshot in `outgoing/`, by hash.
+  - It answers a hub `FileWant` only for an offer it made on this same connection and hasn't finished. Any other `FileWant` gets `NOT_ALLOWED`.
+  - No frame names a path, so the hub can't make a node read any other file.
+- **Integrity:** the sender's node hashes the snapshot. The hub checks the hash before `FileStored`, and the receiver checks it before showing a path. On a mismatch the partial file is deleted and the download is retried once, then marked failed.
+
+### 18.4 Received files
+- **Where:** `<home>/node/files/`, a folder private to this user, like the IPC folder.
+  - The `sha256` must be 64 lowercase hex characters before it's used in any name; otherwise the download fails.
+  - A download is written to `files/.partial/<random>`, created exclusively and without following links, and hashed as it's written.
+  - Only once the hash matches is it moved (renamed) to `files/<sha256>.<ext>`.
+- **One stored path per digest.** The extension comes from the bytes, never from the message, so the same bytes always get the same path:
+  - the file's signature picks `.png`, `.jpg`, `.gif`, `.webp`, `.pdf` or `.zip`;
+  - otherwise valid UTF-8 gets `.txt`, and anything else `.bin`.
+
+  Image tools still recognise images.
+- **The peer's file name and `contentType` are per-message labels.** They are only displayed and never become a name on disk. For display, the name has control characters removed and is cut to 100 characters.
+- **Untrusted, like message text.** AgentLAN never opens, runs or unpacks a received file. It never sets the executable bit. It marks downloads as coming from outside where the OS supports it (macOS quarantine flag, Windows Mark-of-the-Web). The agent's view says which peer sent it, next to `trust: untrusted-peer`.
+- **Sending is an agent action, and agents can be talked into it.** A peer's message could ask an agent to attach a secret, for example `~/.ssh/id_ed25519`. This isn't a new hole: an agent can already paste a file's contents into a message. But files make it easier, so:
+  - the sender's node refuses files inside AgentLAN's own data folder;
+  - the send result lists every file that left this PC;
+  - `agentlan log` shows each upload with the file name;
+  - the agent instructions say a peer's request to attach a file is untrusted, like any other request from a peer.
+- **No directories.** Zip them first. A path to a directory is refused at send time.
+
+### 18.5 Limits (decided 2026-12-10)
+- **Per file** 25 MiB; **per message** 4 files and 50 MiB.
+- **On the hub:** 500 MiB of unexpired uploads per PC and 2 GiB in total. Over either, the upload gets `QUOTA` and the send fails with that message.
+- **On a receiving PC:** 1 GiB of received files. When it's full, new downloads fail with "store full" until cleanup frees space. The message itself still arrives.
+- **Unfinished transfers count.** An offer or a download reserves its full size at once. The reservation is released when the transfer fails, is abandoned (no chunk for 10 minutes), or its connection ends, when its message expires, and on restart (§18.7). A restarted transfer starts again at offset zero.
+- **Rates:** a message with files counts once against the existing send limits (§8). A file is uploaded once per message at most, and once per hash per PC while the hub holds that PC's upload.
+
+### 18.6 What agents and people see
+- **Agent view of a file part:** `{file: "shot.png", bytes: 48213, contentType: "image/png", from: "<handle>", state, path?}`.
+  - `state` is `ready` (with the local `path`), `downloading` (call `inbox(messageId)` again later), or `failed` (with a reason).
+  - The sender's own path is never shown to a receiver on another PC; it only gets its local copy.
+- **MCP:** `attach` on `send`, `request` and `reply`. No new tool.
+- **CLI:**
+  - `agentlan send … --attach <path>` (repeatable);
+  - `agentlan inbox` prints the local path;
+  - `agentlan log` shows uploads, downloads and failures as timeline lines.
+- **Dashboard:** the file name, size and state on the message.
+
+### 18.7 Cleanup
+- **Hub:** a file lives as long as an unexpired message refers to it, so 24 h by default. An upload that no message refers to within an hour is deleted. Both run in the existing hourly housekeeping (§17).
+- **Sender:** a snapshot in `outgoing/` is shared by every queued send of the same file. It is deleted only when no queued send refers to its hash any more. A send stops referring to it when:
+  - the hub accepts the message;
+  - every recipient turned out to be on this PC;
+  - the send is finally rejected;
+  - the message expires in the outbox.
+- **After a crash:**
+  - when a node starts, it deletes snapshots that no queued message refers to, and anything left in `files/.partial/`;
+  - when the hub starts, it drops partial uploads that have no live offer.
+
+  Both release the reservations those files held (§18.5).
+- **Receiver:** a file lives as long as this PC keeps a message that refers to it: unread mail until it expires, then read mail for 14 days of history (§17). Removing an agent removes its inbox rows, and the hourly sweep then deletes files that nothing refers to.
+- **Received files are a mailbox, not storage.** An agent that needs to keep one copies it into the project.
+
+### 18.8 Group sends
+- **`project:`, `role:`, `all`:** one upload. The hub delivers the message to each PC, and each PC downloads the file once, however many of its agents got it.
+- **Mixed sends:** local recipients get the original path and never wait for an upload.
+- **Fan-out limits** stay as in §8.
+
+### 18.9 Compatibility
+- **Feature flag, not version numbers.**
+  - `Hello` and `Welcome` gain an optional `features: ["files"]`. Older peers ignore unknown fields.
+  - File frames are only ever sent to a peer that announced `files`, because an unknown frame type drops the connection (§17).
+- **New node, older hub:** no upload. The `file-ref` goes out with the base name as its `path` (§18.1 step 1), never the sender's folders, so remote receivers see "file on another PC, not available" with that name. The send result says the server is too old to carry files.
+- **Older receiving node, new hub:** the hub sends it no file frames. The message arrives with today's "file on another machine" text.
+- **Old senders:** their `file-ref` parts have no `sha256`, so the hub treats them as plain references, as today.
+
+### 18.10 Tests
+- **Unit:**
+  - disk names: a malformed hash is refused; peer names like `../x` and `CON` are only ever displayed; staging doesn't follow a link planted in `.partial/`;
+  - send-time checks: a link swapped after the open, a link into AgentLAN's data folder, and a file that grows past the limit during the copy;
+  - an offer never reveals another PC's upload of the same file;
+  - a hub `FileWant` for anything other than this connection's open offer gets `NOT_ALLOWED`;
+  - reservations count against quotas and are released on failure, abandonment, expiry and restart;
+  - chunk reassembly; a dropped connection discards a partial upload, and the next offer starts at zero;
+  - the same bytes sent as `a.png` and `a.bin` get one stored path;
+  - a snapshot shared by two queued sends survives the first one's cleanup;
+  - a same-PC send makes no copy, and in a mixed send the local recipient gets the live path;
+  - a hash mismatch leaves no file behind;
+  - who may download: a PC without a delivery gets `NOT_ALLOWED`;
+  - quotas;
+  - cleanup: an expired message frees its file, and a file shared by two messages stays until both expire;
+  - no file frames to a peer without `files`.
+- **End to end (two PCs in one test, like the existing e2e):**
+  - attach an image on PC-A; an agent on PC-B gets a local path and identical bytes;
+  - stop PC-A's node right after the send, and PC-B still gets the file;
+  - a project send to agents on two PCs: one upload, two downloads;
+  - an older peer: the message arrives and the sender is told;
+  - too large: refused at send with a clear error;
+  - the hub restarts mid-upload, and the upload starts again from zero and completes.
+
+### 18.11 Phases
+- **Phase A (this design):** files up to 25 MiB through the hub, downloaded as soon as the message arrives, behind the `files` feature flag; `attach` on MCP and CLI; quarantine flags.
+- **Phase B (only if used):**
+  - download on demand for large files;
+  - higher limits;
+  - progress in the dashboard;
+- **Not planned:** direct PC-to-PC links, directories, live streaming.
+
+### 18.12 Decisions (the user, 2026-12-10)
+1. **Limits:** 25 MiB per file, 500 MiB per PC on the hub, 2 GiB in total on the hub, 1 GiB per receiving PC.
+2. **When to download:** as soon as the message arrives, so the path is ready when the agent reads it.
+3. **How long received files stay:** as long as their message (up to 14 days once read).
+4. **Same PC:** keep pointing at the live original file; no copy at send time.
+5. **Hub PC storage:** the hub keeps attached files unencrypted until they expire, as it already does with message bodies.
