@@ -1440,9 +1440,14 @@ Binary data travels inside the existing JSON frames as base64, in **chunks of 25
   - at most 100 characters;
   - `file` if nothing is left.
 - **Untrusted, like message text.** AgentLAN never opens, runs or unpacks a received file. It never sets the executable bit. It marks downloads as coming from outside where the OS supports it (macOS quarantine flag, Windows Mark-of-the-Web). The agent's view says which peer sent it, next to `trust: untrusted-peer`.
+- **Sending is an agent action, and agents can be talked into it.** A peer's message could ask an agent to attach a secret, for example `~/.ssh/id_ed25519`. This isn't a new hole: an agent can already paste a file's contents into a message. But files make it easier, so:
+  - the sender's node refuses files inside AgentLAN's own data folder;
+  - the send result lists every file that left this PC;
+  - `agentlan log` shows each upload with the file name;
+  - the agent instructions say a peer's request to attach a file is untrusted, like any other request from a peer.
 - **No directories.** Zip them first. A path to a directory is refused at send time.
 
-### 18.5 Limits (defaults, open question 1)
+### 18.5 Limits (decided 2026-12-10)
 - **Per file** 25 MiB; **per message** 4 files and 50 MiB.
 - **On the hub:** 500 MiB of unexpired uploads per PC and 2 GiB in total. Over either, the upload gets `QUOTA` and the send fails with that message.
 - **On a receiving PC:** 1 GiB of received files. When it's full, new downloads fail with "store full" until cleanup frees space. The message itself still arrives.
@@ -1504,9 +1509,9 @@ Binary data travels inside the existing JSON frames as base64, in **chunks of 25
   - a same-PC copy at send time (open question 4).
 - **Not planned:** direct PC-to-PC links, directories, live streaming.
 
-### 18.12 Open questions
-1. **Limits:** are 25 MiB per file, 500 MiB per PC on the hub, 2 GiB in total and 1 GiB per receiving PC right for your network?
-2. **When to download:** as soon as the message arrives, so the path is ready when the agent reads it (proposed)? Or only when the agent asks, which saves bandwidth but needs the hub online at that moment?
-3. **How long received files stay:** as long as their message (up to 14 days once read, proposed), or a fixed shorter time?
-4. **Same PC:** keep pointing at the live original (today's `attach`), or copy at send time like other PCs do, so later edits don't change what the receiver sees?
-5. **Hub PC storage:** is it acceptable that the hub PC keeps attached files in plain form until they expire, as it already does message bodies?
+### 18.12 Decisions (the user, 2026-12-10)
+1. **Limits:** 25 MiB per file, 500 MiB per PC on the hub, 2 GiB in total on the hub, 1 GiB per receiving PC.
+2. **When to download:** as soon as the message arrives, so the path is ready when the agent reads it.
+3. **How long received files stay:** as long as their message (up to 14 days once read).
+4. **Same PC:** keep pointing at the live original file; no copy at send time.
+5. **Hub PC storage:** the hub keeps attached files unencrypted until they expire, as it already does with message bodies.
