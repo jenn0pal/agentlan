@@ -92,6 +92,13 @@
         return b.phase === 'started'
           ? { icon: '⚙', cls: '', text: `waking worker ${who}` }
           : { icon: '⚙', cls: '', text: `worker ${who}: ${str(b.outcome)} (${Number(b.seconds || 0).toFixed(1)}s)` };
+      case 'file': {
+        // File transfer between PCs (mirrors `agentlan log`).
+        const size = typeof b.bytes === 'number' ? ` (${b.bytes} bytes)` : '';
+        if (typeof b.uploaded === 'string') return { icon: '⇡', cls: 'minor', text: `sent file ${str(b.uploaded)} to the server${size}` };
+        if (typeof b.downloaded === 'string') return { icon: '⇣', cls: 'minor', text: `received file ${str(b.downloaded)}${size}` };
+        return { icon: '✗', cls: 'bad', text: `file ${str(b.failed)} not received: ${str(b.reason)}` };
+      }
       case 'pause': return { icon: '⏸', cls: 'bad', text: `paused ${str(b.key)} (${str(b.reason)})` };
       case 'resume': return { icon: '▶', cls: '', text: `resumed ${str(b.key)}` };
       case 'node': return { icon: '⏻', cls: 'minor', text: b.status === 'started' ? `node started (${str(b.version)}${b.withHub ? ', with the server' : ''})` : `node ${str(b.status)}` };

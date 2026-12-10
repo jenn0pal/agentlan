@@ -298,6 +298,17 @@ impl Amf {
         for p in &self.parts {
             if let Some(t) = &p.text {
                 s.push_str(t);
+            } else if p.media_type.as_deref() == Some(MT_FILE_REF) {
+                // A file from another PC shows its local copy (or why there isn't one yet).
+                let d = p.data.as_ref();
+                let name = p.filename.as_deref().unwrap_or("file");
+                let field = |v: Option<&Value>, k: &str| v.and_then(|v| v.get(k)).and_then(Value::as_str).unwrap_or_default().to_string();
+                let local = d.and_then(|d| d.get("local"));
+                s.push_str(&match (local, field(local, "path")) {
+                    (Some(_), path) if !path.is_empty() => format!("[file {name}: {path}]"),
+                    (Some(l), _) => format!("[file {name}: {} {}]", field(Some(l), "state"), field(Some(l), "reason")).replace(" ]", "]"),
+                    (None, _) => format!("[file {}]", Some(field(d, "path")).filter(|p| !p.is_empty()).unwrap_or_else(|| name.to_string())),
+                });
             } else {
                 s.push_str(&format!(
                     "[{}{}]",
@@ -308,6 +319,38 @@ impl Amf {
             s.push('\n');
         }
         s
+    }
+}
+
+impl SendDraft {
+    /// Attach files by absolute path (PROPOSAL §18): one `file-ref` part per path, marked for the
+    /// sender's node, which opens, checks and stamps each one. `text` becomes the first part so
+    /// the files go beside it.
+    pub fn attach(&mut self, paths: &[&str]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if self.parts.is_some() && self.text.is_some() {
+            return Err("give text or parts, not both".into());
+        }
+        let mut list = match self.parts.take() {
+            Some(p) => p,
+            None => self.text.take().map(Part::text).into_iter().collect(),
+        };
+        for path in paths {
+            let p = std::path::Path::new(path);
+            if !p.is_absolute() {
+                return Err(format!("attach needs absolute paths, got '{path}' (this tool may run in a different folder than you)"));
+            }
+            list.push(Part {
+                data: Some(serde_json::json!({"path": path, "attach": true})),
+                media_type: Some(MT_FILE_REF.into()),
+                filename: p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                ..Default::default()
+            });
+        }
+        self.parts = Some(list);
+        Ok(())
     }
 }
 

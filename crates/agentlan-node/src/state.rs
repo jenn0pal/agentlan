@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS activity(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TE
 CREATE INDEX IF NOT EXISTS activity_thread ON activity(thread_id);
 CREATE INDEX IF NOT EXISTS activity_ts ON activity(ts);
 CREATE TABLE IF NOT EXISTS agent_seen(agent_id TEXT PRIMARY KEY, ts TEXT NOT NULL, guessed INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS files(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, state TEXT NOT NULL, path TEXT, reason TEXT, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS files(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, state TEXT NOT NULL, path TEXT, reason TEXT, at TEXT NOT NULL, name TEXT);
 "#;
 
 /// How long and how much activity history a node keeps (`agentlan log`).

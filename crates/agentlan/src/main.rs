@@ -195,6 +195,9 @@ enum Cmd {
         /// Continue an existing thread (thr_…).
         #[arg(long)]
         thread: Option<String>,
+        /// Attach a file (repeatable; at most 4, 25 MiB each). Agents on other PCs get a copy.
+        #[arg(long)]
+        attach: Vec<PathBuf>,
         #[arg(long)]
         stdin: bool,
         #[arg(long)]
@@ -840,7 +843,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
         Cmd::Log { follow, network, agent, thread, since, limit, body, json } => {
             logcli::run(home, logcli::LogArgs { follow, network, agent, thread, since, limit, body, json }).await?
         }
-        Cmd::Send { as_agent, target, text, subject, intent, id, reply_to, thread, stdin, json } => {
+        Cmd::Send { as_agent, target, text, subject, intent, id, reply_to, thread, attach, stdin, json } => {
             let mut draft = if stdin || text.as_deref() == Some("-") {
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)?;
@@ -859,6 +862,8 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             draft.id = id.or(draft.id);
             draft.in_reply_to = reply_to.or(draft.in_reply_to);
             draft.thread_id = thread.or(draft.thread_id);
+            let attach: Vec<String> = attach.iter().map(|p| std::path::absolute(p).map(|a| a.to_string_lossy().into_owned())).collect::<std::io::Result<_>>()?;
+            draft.attach(&attach.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|e| anyhow!(e))?;
             let v = call(home, IpcOp::Send { as_agent: Some(as_agent), draft }).await?;
             print_value(&v, json, |v| {
                 let remote = &v["remote"];
@@ -868,7 +873,9 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                     Some("rejected") => format!("remote: rejected — {} {}", remote["code"].as_str().unwrap_or(""), remote["msg"].as_str().unwrap_or("")),
                     _ => "remote: none".into(),
                 };
-                format!("✓ {}  local: {} delivered · {}{}", v["id"].as_str().unwrap_or("?"), v["local"], r, if v["duplicate"] == true { "  (duplicate)" } else { "" })
+                let files: Vec<&str> = v["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let files = if files.is_empty() { String::new() } else { format!(" · files leaving this PC: {}", files.join(", ")) };
+                format!("✓ {}  local: {} delivered · {}{files}{}", v["id"].as_str().unwrap_or("?"), v["local"], r, if v["duplicate"] == true { "  (duplicate)" } else { "" })
             });
         }
         Cmd::Request { as_agent, target, text, subject, wait, json } => {

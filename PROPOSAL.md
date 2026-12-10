@@ -1388,7 +1388,7 @@ Before this, nothing was ever deleted: every identity a session or subagent regi
 - **Reviews:** the advisor and Codex found the quiet-session-across-a-restart case, the name-reuse order on resync, queued mail from a removed sender, waits on an expiring agent, a half-done removal, and old messages read today; all fixed. User-made profiles became `pinned`.
 - **Tests:** unit tests for trimming on both sides, removal on resync (including a new agent reusing a removed name) and silent PCs; an end-to-end test across two PCs: dry run, refusing a live agent, prune, `rm` of user-made profiles, the other PC and a fresh snapshot forgetting them, mail to a removed agent refused, expiry on its own, and a quiet session's agent surviving a node restart (this part fails without the hourly re-stamp).
 
-## 18. File transfer between PCs (design)
+## 18. File transfer between PCs (built in v0.4.0)
 
 **Problem:** an agent can attach a file only by path (`send` with `attach: ["<path>"]` makes a `file-ref` part). That works when the receiver is on the same PC, because it opens the path itself. On another PC the path points at a disk it doesn't have. The only other options today are a git ref, a URL, or a `raw` part of at most 64 KiB, which is smaller than most screenshots, and agents never see `raw` bytes anyway (they're shown as `{mediaType, filename, bytes}`).
 

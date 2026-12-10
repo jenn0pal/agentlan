@@ -2029,3 +2029,79 @@ fn service_run_serves_and_stops_cleanly() {
     #[cfg(not(unix))]
     e.kill(svc);
 }
+
+/// File transfer between PCs (PROPOSAL §18): files go through the server, and each receiving PC
+/// gets its own local copy, named by its bytes.
+#[test]
+fn files_cross_pcs_through_the_server() {
+    let mut e = Env::new();
+    let hub = e.network(&[("n1", "pc-one"), ("n2", "pc-two"), ("n3", "pc-three")]);
+    e.run("n1", &["agent", "add", "lead", "--role", "lead", "--project", "shop"]);
+    e.run("n2", &["agent", "add", "rev", "--role", "reviewer", "--project", "shop"]);
+    e.run("n3", &["agent", "add", "qa", "--role", "qa", "--project", "shop"]);
+    for n in ["n1", "n2", "n3"] {
+        e.start_node(n);
+    }
+    wait_until("nodes ready", T, || ["n1", "n2", "n3"].iter().all(|n| e.status(n)["hub"] == "ready"));
+    // A PNG of a bit more than two chunks.
+    let shot = e.root.join("shot.png");
+    let bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n".iter().copied().chain((0..600_000u32).map(|i| (i % 251) as u8)).collect();
+    std::fs::write(&shot, &bytes).unwrap();
+    let copy_of = |e: &Env, home: &str, agent: &str, id: &str| -> Option<PathBuf> {
+        let v = e.json(home, &["inbox", "--as", agent, "--json"]);
+        let m = v["messages"].as_array()?.iter().find(|m| m["id"] == id)?.clone();
+        let local = m["parts"].as_array()?.iter().find(|p| p["data"]["local"].is_object())?["data"]["local"].clone();
+        assert_ne!(local["state"], "failed", "{m}");
+        local["path"].as_str().map(PathBuf::from)
+    };
+
+    // Too large: refused at send, with the reason.
+    let big = e.root.join("big.bin");
+    std::fs::File::create(&big).unwrap().set_len(26 << 20).unwrap();
+    let out = e.cmd("n1", &["send", "--as", "lead", "@rev@pc-two", "big", "--attach", big.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("limit"), "{out:?}");
+
+    // Sent while the server is down: once it's back, the file goes up first, then the message.
+    e.kill(hub);
+    wait_until("n1 sees the server down", T, || e.status("n1")["hub"] == "offline");
+    let r = e.json("n1", &["send", "--as", "lead", "@rev@pc-two", "while you were out", "--attach", shot.to_str().unwrap(), "--json"]);
+    assert_eq!((r["remote"]["status"].as_str(), &r["files"]), (Some("queued"), &serde_json::json!(["shot.png"])), "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    e.spawn("hub", &["hub", "run"]);
+    let mut copy = None;
+    wait_until("rev has a local copy", T, || {
+        copy = copy_of(&e, "n2", "rev", &id);
+        copy.is_some()
+    });
+    let copy = copy.unwrap();
+    assert!(copy.starts_with(e.home("n2")) && copy.extension().is_some_and(|x| x == "png"), "{copy:?}");
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    // Both logs name the file.
+    wait_until("upload and download in the logs", T, || {
+        let has = |home: &str, k: &str| log_rows(&e, home, &["--json"]).iter().any(|r| r["kind"] == "file" && r["body"][k] == "shot.png");
+        has("n1", "uploaded") && has("n2", "downloaded")
+    });
+
+    // A project send reaches agents on two PCs, and the sender can go offline once the server
+    // has the message: the file is already there.
+    for (h, a) in [("n2", "rev"), ("n3", "qa")] {
+        let rx = e.stream(h, &["attach", a, "--json"]);
+        expect(&rx, "attached", T, |v| v["event"] == "attached");
+    }
+    wait_until("rev and qa online for n1", T, || {
+        let ls = e.json("n1", &["ls", "--json"]);
+        ["rev@pc-two", "qa@pc-three"].iter().all(|h| ls["agents"].as_array().unwrap().iter().any(|a| a["handle"] == *h && a["state"] == "online"))
+    });
+    let r = e.json("n1", &["send", "--as", "lead", "project:shop", "new screenshot", "--attach", shot.to_str().unwrap(), "--json"]);
+    assert_eq!(r["remote"]["status"], "accepted", "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    e.run("n1", &["node", "stop"]);
+    for (h, a) in [("n2", "rev"), ("n3", "qa")] {
+        let mut copy = None;
+        wait_until("a local copy on each PC", T, || {
+            copy = copy_of(&e, h, a, &id);
+            copy.is_some()
+        });
+        assert_eq!(std::fs::read(copy.unwrap()).unwrap(), bytes, "{h}");
+    }
+}

@@ -171,6 +171,16 @@ pub fn render(r: &ActivityRow, tag: &str) -> String {
             "started" => format!("{t}    ⚙ waking worker {who}"),
             _ => format!("{t}    ⚙ worker {who}: {} ({:.1}s)", clean(s(b, "outcome"), false), b["seconds"].as_f64().unwrap_or(0.0)),
         },
+        "file" => {
+            let bytes = b["bytes"].as_u64().map(|n| format!(" ({n} bytes)")).unwrap_or_default();
+            if b["uploaded"].is_string() {
+                format!("{t}    ⇡ sent file {} to the server{bytes}", clean(s(b, "uploaded"), false))
+            } else if b["downloaded"].is_string() {
+                format!("{t}    ⇣ received file {}{bytes}", clean(s(b, "downloaded"), false))
+            } else {
+                format!("{t}    ✗ file {} not received: {}", clean(s(b, "failed"), false), clean(s(b, "reason"), false))
+            }
+        }
         "pause" => format!("{t}    ⏸ paused {} ({})", clean(s(b, "key"), false), clean(s(b, "reason"), false)),
         "resume" => format!("{t}    ▶ resumed {}", clean(s(b, "key"), false)),
         "node" => match s(b, "status") {

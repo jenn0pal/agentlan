@@ -258,13 +258,19 @@ impl NodeState {
             let Some(d) = p.data.as_ref() else { continue };
             let Some(sha) = d["sha256"].as_str().filter(|s| valid_sha256(s)) else { continue };
             // A file that failed earlier (e.g. the store was full) is tried again for new mail.
+            let name = files::display_name(p.filename.as_deref().unwrap_or_default());
             self.db.execute(
-                "INSERT INTO files(sha256, size, state, at) VALUES(?1, ?2, 'pending', ?3)
+                "INSERT INTO files(sha256, size, state, at, name) VALUES(?1, ?2, 'pending', ?3, ?4)
                  ON CONFLICT(sha256) DO UPDATE SET state='pending', reason=NULL, at=?3 WHERE state='failed'",
-                params![sha, d["bytes"].as_u64().unwrap_or(0) as i64, now().to_rfc3339()],
+                params![sha, d["bytes"].as_u64().unwrap_or(0) as i64, now().to_rfc3339(), name],
             )?;
         }
         Ok(())
+    }
+
+    /// The (display) name a file was first received under, for the log.
+    fn file_name(&self, sha: &str) -> String {
+        self.db.query_row("SELECT name FROM files WHERE sha256=?1", params![sha], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_default()
     }
 
     fn set_file(&self, sha: &str, state: &str, path: Option<&Path>, reason: Option<&str>) -> Result<()> {
@@ -355,7 +361,7 @@ impl NodeState {
             Ok(dest) => {
                 files::quarantine(&dest);
                 self.set_file(&d.sha, "ready", Some(&dest), None)?;
-                self.activity("file", None, None, json!({"downloaded": d.sha, "bytes": d.size}));
+                self.activity("file", None, None, json!({"downloaded": self.file_name(&d.sha), "bytes": d.size, "sha256": d.sha}));
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&d.path);
@@ -369,7 +375,7 @@ impl NodeState {
         if let Some(d) = self.xfer.down.take() {
             let _ = std::fs::remove_file(&d.path);
             self.set_file(&d.sha, "failed", None, Some(why))?;
-            self.activity("file", None, None, json!({"failed": d.sha, "reason": why}));
+            self.activity("file", None, None, json!({"failed": self.file_name(&d.sha), "reason": why, "sha256": d.sha}));
         }
         self.pump()
     }
