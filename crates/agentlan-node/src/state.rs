@@ -2724,7 +2724,7 @@ mod tests {
     async fn a_request_the_server_refuses_fails_at_once() {
         let (mut st, home) = test_state("refused");
         let mut rx = conn(&mut st, 1, 4);
-        let result = SendResult { id: "msg_req".into(), thread_id: "msg_req".into(), local: 0, remote: RemoteResult::Queued, duplicate: false, client_id: None };
+        let result = SendResult { id: "msg_req".into(), thread_id: "msg_req".into(), local: 0, remote: RemoteResult::Queued, duplicate: false, client_id: None, files: vec![] };
         let deadline = Instant::now() + Duration::from_secs(60);
         st.waiters.push(Waiter { conn: 1, req: 7, agent: "agt_me".into(), deadline, in_reply_to: Some("msg_req".into()), request: Some(result) });
         let refused = RemoteResult::Rejected { code: "UNKNOWN_RECIPIENT".into(), msg: "no agent @typo@pc".into() };

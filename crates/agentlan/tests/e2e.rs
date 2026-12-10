@@ -672,15 +672,16 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
         assert!(names.contains(&t), "missing tool {t}: {names:?}");
     }
 
-    // Claude → Codex request.
-    // With a file attached by path: nothing is copied, the receiver on another PC sees a reference.
-    let shot = std::env::temp_dir().join(format!("agl-e2e-attach-{}.txt", std::process::id()));
+    // Claude → Codex request, with a file attached by path. It's copied through the server and
+    // the receiver on another PC gets its own local copy, never the sender's folders (§18).
+    let shot = e.root.join("pr-12.diff");
     std::fs::write(&shot, b"diff --git").unwrap();
     let sent = back.tool(
         "send",
         serde_json::json!({"to": "@reviewer@pc-two", "intent": "request", "subject": "PR 12", "text": "please review src/auth.rs", "attach": [shot.to_str().unwrap()]}),
     );
     assert_eq!(sent["structuredContent"]["sent"]["remote"]["status"], "accepted", "{sent}");
+    assert_eq!(sent["structuredContent"]["sent"]["files"], serde_json::json!(["pr-12.diff"]), "{sent}");
     let req_id = sent["structuredContent"]["sent"]["id"].as_str().unwrap().to_string();
     back.tool_err("send", serde_json::json!({"to": "@reviewer@pc-two", "text": "a", "parts": [{"text": "b"}], "attach": [shot.to_str().unwrap()]}), "INVALID");
 
@@ -691,10 +692,21 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
     let text: Value = serde_json::from_str(got["content"][0]["text"].as_str().unwrap()).expect("codex text is JSON");
     assert_eq!(text["messages"][0]["id"], req_id.as_str());
     let file = &got["structuredContent"]["messages"][0]["parts"][1];
-    assert_eq!(file["data"]["path"], shot.to_str().unwrap(), "{got}");
+    assert_eq!(file["data"]["path"], "pr-12.diff", "only the base name crosses PCs: {got}");
     assert_eq!(file["data"]["bytes"], 10);
-    assert_eq!(got["structuredContent"]["views"][req_id.as_str()]["fileRefs"][0]["onYourMachine"], false, "{got}");
-    let _ = std::fs::remove_file(&shot);
+    // The download starts on arrival; the agent's view points at the local copy once it's there.
+    let mut view = Value::Null;
+    wait_until("file copied to pc-two", T, || {
+        let v = rev.tool("inbox", serde_json::json!({"messageId": req_id}));
+        view = v["structuredContent"]["views"][req_id.as_str()]["fileRefs"][0].clone();
+        view["state"] == "ready"
+    });
+    let copy = PathBuf::from(view["path"].as_str().unwrap());
+    assert!(copy.starts_with(e.home("n2")), "{view}");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"diff --git");
+    assert_eq!((view["from"].as_str(), view["trust"].as_str(), view["file"].as_str()), (Some("backend@pc-one"), Some("untrusted-peer"), Some("pr-12.diff")), "{view}");
+    // The sender's copy for the server is gone once the hub accepted the message.
+    assert_eq!(std::fs::read_dir(e.home("n1").join("node/outgoing")).map(|d| d.count()).unwrap_or(0), 0);
 
     // Codex replies; recipient and thread come from the original.
     let rep = rev.tool("reply", serde_json::json!({"messageId": req_id, "text": "lgtm, one nit on token expiry"}));
