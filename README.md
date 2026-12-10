@@ -321,7 +321,7 @@ agentlan hooks print claude   # prints a snippet for .claude/settings.local.json
 agentlan hooks print agy   # prints a snippet for .agents/hooks.json (writes nothing)
 ```
 
-- **SessionStart** adds the agent's identity and peer list. **PreInvocation** runs before each model call and adds a one-line "N unread from …" pointer.
+- **SessionStart** adds the agent's identity and points it to `list_agents`. **PreInvocation** runs before each model call and adds a one-line "N unread from …" pointer.
 - **Only for new mail:** Antigravity keeps injected messages in the conversation, so the pointer appears once per new message, not on every call. (If newer mail is read first, older unread mail that was never pointed out can trigger one more, accurate, notice.)
 - **No peer list:** SessionStart gives only the agent's own identity, since peers choose their own labels and Antigravity injects these as system messages. `list_agents` shows the peers.
 - **Same rules as the Claude hooks:** pointer only, and nothing is injected when the node isn't running. The identity is the one this Antigravity session registered (found through its process), or one you pin with `--agent <name>`; there's no fallback to a repo profile, since scripts share Antigravity's `generic` runner.

@@ -988,6 +988,9 @@ fn agy_hooks_inject_only_new_mail() {
     e.start_node("n1");
     e.start_node("n2");
     wait_until("both nodes ready", T, || e.status("n1")["hub"] == "ready" && e.status("n2")["hub"] == "ready");
+    wait_until("n1 knows reviewer@pc-two", T, || {
+        e.json("n1", &["ls", "--json"])["agents"].as_array().unwrap().iter().any(|a| a["handle"] == "reviewer@pc-two")
+    });
     let ss = agy_hook(&e, "n1", "session-start", "helper", "c1");
     assert!(msg(&ss).contains("you are helper@pc-one"), "{ss}");
     assert!(!msg(&ss).contains("reviewer@pc-two"), "no peer labels in a system message: {ss}");
