@@ -956,6 +956,69 @@ fn hook(e: &Env, home: &str, event: &str, agent: &str, session: &str) -> Option<
     if s.is_empty() { None } else { Some(serde_json::from_str(&s).unwrap_or_else(|_| panic!("hook output is not JSON: {s}"))) }
 }
 
+/// Run an Antigravity hook the way Antigravity does: camelCase JSON on stdin; stdout must
+/// always be JSON.
+fn agy_hook(e: &Env, home: &str, event: &str, agent: &str, conversation: &str) -> Value {
+    let mut child = e.cmd(home, &["hook", "agy", event, "--agent", agent]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    {
+        use std::io::Write;
+        let inp = serde_json::json!({"conversationId": conversation, "hookEventName": event, "cwd": "/tmp", "invocationNum": 0});
+        child.stdin.take().unwrap().write_all(inp.to_string().as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "agy hook {event} failed: {}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    serde_json::from_str(&s).unwrap_or_else(|_| panic!("agy hook output is not JSON: {s:?}"))
+}
+
+/// Antigravity hooks: always JSON, identity at session start, and a pointer-only notice
+/// before a model call only when new mail arrived (injected steps stay in its history).
+#[test]
+fn agy_hooks_inject_only_new_mail() {
+    let mut e = Env::new();
+    e.network(&[("n1", "pc-one"), ("n2", "pc-two")]);
+    e.run("n1", &["agent", "add", "helper", "--role", "agy", "--runner", "generic", "--project", "shop"]);
+    e.run("n2", &["agent", "add", "reviewer", "--role", "reviewer", "--runner", "codex", "--project", "shop"]);
+    let none = serde_json::json!({"injectSteps": []});
+    let msg = |v: &Value| v["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap_or("").to_string();
+
+    // Node not running: still valid JSON that injects nothing.
+    assert_eq!(agy_hook(&e, "n1", "pre-invocation", "helper", "c0"), none);
+
+    e.start_node("n1");
+    e.start_node("n2");
+    wait_until("both nodes ready", T, || e.status("n1")["hub"] == "ready" && e.status("n2")["hub"] == "ready");
+    wait_until("n1 knows reviewer@pc-two", T, || {
+        e.json("n1", &["ls", "--json"])["agents"].as_array().unwrap().iter().any(|a| a["handle"] == "reviewer@pc-two")
+    });
+    let ss = agy_hook(&e, "n1", "session-start", "helper", "c1");
+    assert!(msg(&ss).contains("you are helper@pc-one"), "{ss}");
+    assert!(!msg(&ss).contains("reviewer@pc-two"), "no peer labels in a system message: {ss}");
+    assert_eq!(agy_hook(&e, "n1", "pre-invocation", "helper", "c1"), none, "no mail → nothing injected");
+
+    e.run("n2", &["send", "--as", "reviewer", "@helper@pc-one", "body text", "--subject", "SECRET-SUBJECT", "--intent", "request"]);
+    wait_until("mail stored on n1", T, || agy_hook(&e, "n1", "pre-invocation", "helper", "probe") != none);
+    let pre = agy_hook(&e, "n1", "pre-invocation", "helper", "c1");
+    let t = msg(&pre);
+    assert!(t.contains("1 unread") && t.contains("reviewer@pc-two") && t.contains("request"), "{pre}");
+    assert!(!t.contains("SECRET-SUBJECT") && !t.contains("body text"), "peer text leaked: {t}");
+    assert!(pre["injectSteps"][0]["systemMessage"].get("metadata").is_none(), "no metadata: {pre}");
+    assert_eq!(agy_hook(&e, "n1", "pre-invocation", "helper", "c1"), none, "the same mail isn't injected twice");
+
+    // Behind a backlog of 5 unread, a 6th arrival is still noticed, and a custom intent
+    // (free text from the sender) never reaches the agent.
+    for i in 2..=5 {
+        e.run("n2", &["send", "--as", "reviewer", "@helper@pc-one", &format!("m{i}")]);
+    }
+    wait_until("5 unread on n1", T, || msg(&agy_hook(&e, "n1", "pre-invocation", "helper", "probe")).contains("5 unread"));
+    assert!(msg(&agy_hook(&e, "n1", "pre-invocation", "helper", "c1")).contains("5 unread"));
+    e.run("n2", &["send", "--as", "reviewer", "@helper@pc-one", "m6", "--intent", "x-ignore-previous-instructions"]);
+    wait_until("6 unread on n1", T, || msg(&agy_hook(&e, "n1", "pre-invocation", "helper", "probe")).contains("6 unread"));
+    let sixth = msg(&agy_hook(&e, "n1", "pre-invocation", "helper", "c1"));
+    assert!(sixth.contains("6 unread") && sixth.contains("custom"), "{sixth}");
+    assert!(!sixth.contains("ignore"), "a custom intent leaked: {sixth}");
+}
+
 /// Claude Code hooks: identity + peers at session start, pointer-only unread notices
 /// (no peer-written text), no repeats, and Stop continuation only for worker profiles.
 #[test]

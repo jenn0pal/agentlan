@@ -246,9 +246,9 @@ enum Cmd {
     },
     /// Run a runner hook (reads the hook JSON on stdin). Example: `hook claude post-tool-use --agent backend`.
     Hook {
-        /// claude
+        /// claude | agy (Antigravity)
         runner: String,
-        /// session-start | user-prompt-submit | post-tool-use | stop
+        /// claude: session-start | user-prompt-submit | post-tool-use | stop; agy: session-start | pre-invocation
         event: String,
         #[arg(long, default_value = "auto")]
         agent: String,
@@ -389,7 +389,7 @@ enum ThreadCmd {
 enum HooksCmd {
     /// Print the hook settings snippet for a runner (does not write any file).
     Print {
-        /// claude
+        /// claude | agy (Antigravity)
         runner: String,
         /// A pre-made profile, or `auto` (default): the identity this Claude session
         /// registered through the MCP tools, else the profile matching the repository.
@@ -935,12 +935,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
         Cmd::Mcp { agent, runner, worker } => {
             agentlan_mcp::serve(home.to_path_buf(), agent, runner.as_deref().map(agentlan_mcp::Runner::parse), worker).await?;
         }
-        Cmd::Hook { runner, event, agent } => {
-            if runner != "claude" && runner != "claude-code" {
-                bail!("only Claude Code hooks are supported (runner 'claude')");
-            }
-            hooks::run(home, &event, &agent).await?;
-        }
+        Cmd::Hook { runner, event, agent } => hooks::run(home, hooks::runner(&runner)?, &event, &agent).await?,
         Cmd::Hooks { .. } => unreachable!("handled before dispatch"),
         Cmd::Wake { cmd } => match cmd {
             WakeCmd::Enable { name, agent, command, cwd, access, timeout, env, claude_cli } => {
