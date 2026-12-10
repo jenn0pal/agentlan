@@ -124,6 +124,7 @@ dependencies = [
  "data-encoding",
  "if-addrs",
  "interprocess",
+ "libc",
  "semver",
  "serde",
  "serde_json",

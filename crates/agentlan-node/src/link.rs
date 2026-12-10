@@ -21,14 +21,18 @@ pub enum LinkCtl {
 pub struct Welcome {
     pub heartbeat_ms: u64,
     pub lease_ms: u64,
+    /// The hub carries files (PROPOSAL §18).
+    pub files: bool,
 }
 
 async fn connect(addr: &str, key: &StaticKey, hub_key: &[u8]) -> Result<(agentlan_net::FrameReader, agentlan_net::FrameWriter, Welcome)> {
     let s = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await.context("connect timed out")??;
     let (mut rd, mut wr, _) = agentlan_net::connect_initiator(s, &key.private, Some(hub_key)).await?;
-    wr.send(&NodeToHub::Hello { protos: vec![PROTO_VERSION], app_ver: env!("CARGO_PKG_VERSION").into(), features: vec![] }).await?;
+    wr.send(&NodeToHub::Hello { protos: vec![PROTO_VERSION], app_ver: env!("CARGO_PKG_VERSION").into(), features: vec![agentlan_proto::FEATURE_FILES.into()] }).await?;
     match tokio::time::timeout(Duration::from_secs(10), rd.recv::<HubToNode>()).await?? {
-        Some(HubToNode::Welcome { heartbeat_ms, lease_ms, .. }) => Ok((rd, wr, Welcome { heartbeat_ms, lease_ms })),
+        Some(HubToNode::Welcome { heartbeat_ms, lease_ms, features, .. }) => {
+            Ok((rd, wr, Welcome { heartbeat_ms, lease_ms, files: features.iter().any(|f| f == agentlan_proto::FEATURE_FILES) }))
+        }
         Some(HubToNode::Error { code, msg }) => bail!("{code}: {msg}"),
         Some(other) => bail!("unexpected first frame: {other:?}"),
         None => bail!("hub closed the connection"),
@@ -63,7 +67,7 @@ pub async fn run(cfg: NodeFile, key: StaticKey, cmd: mpsc::UnboundedSender<NCmd>
             info!("node: connected to hub at {addr}");
             backoff = 250;
             let (otx, mut orx) = mpsc::channel::<NodeToHub>(1024);
-            if cmd.send(NCmd::HubUp { tx: otx.clone() }).is_err() {
+            if cmd.send(NCmd::HubUp { tx: otx.clone(), files: welcome.files }).is_err() {
                 return;
             }
             let writer = tokio::spawn(async move {

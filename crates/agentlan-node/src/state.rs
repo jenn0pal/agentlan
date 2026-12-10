@@ -23,6 +23,8 @@ use tracing::{debug, info, warn};
 use crate::NodeFile;
 use crate::link::LinkCtl;
 
+mod xfer;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS messages(msg_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox(
@@ -38,6 +40,7 @@ CREATE TABLE IF NOT EXISTS activity(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TE
 CREATE INDEX IF NOT EXISTS activity_thread ON activity(thread_id);
 CREATE INDEX IF NOT EXISTS activity_ts ON activity(ts);
 CREATE TABLE IF NOT EXISTS agent_seen(agent_id TEXT PRIMARY KEY, ts TEXT NOT NULL, guessed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS files(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, state TEXT NOT NULL, path TEXT, reason TEXT, at TEXT NOT NULL);
 "#;
 
 /// How long and how much activity history a node keeps (`agentlan log`).
@@ -88,7 +91,8 @@ pub enum NCmd {
     IpcOpen { conn: u64, tx: mpsc::Sender<IpcOut>, kill: std::sync::Arc<tokio::sync::Notify> },
     IpcClose { conn: u64 },
     Ipc { conn: u64, req: IpcRequest },
-    HubUp { tx: mpsc::Sender<NodeToHub> },
+    /// `files`: the hub announced file transfer (PROPOSAL §18).
+    HubUp { tx: mpsc::Sender<NodeToHub>, files: bool },
     HubFrame(HubToNode),
     HubDown,
     Tick,
@@ -229,6 +233,8 @@ pub struct NodeState {
     seen_dirty: HashMap<String, Ts>,
     /// Next housekeeping run: agent expiry, then trimming old history.
     housekeeping_at: Instant,
+    /// File transfer between PCs (PROPOSAL §18).
+    xfer: xfer::Xfer,
     cmd_tx: mpsc::UnboundedSender<NCmd>,
     rt: tokio::runtime::Handle,
 }
@@ -291,7 +297,7 @@ impl NodeState {
     ) -> Result<NodeState> {
         agentlan_store::migrate(&db, SCHEMA)?;
         let profiles = crate::load_profiles(&home)?.agents;
-        Ok(NodeState {
+        let mut st = NodeState {
             home,
             db,
             cfg,
@@ -324,9 +330,12 @@ impl NodeState {
             wake_finished: HashMap::new(),
             seen_dirty: HashMap::new(),
             housekeeping_at: Instant::now() + agentlan_proto::housekeeping_every().min(Duration::from_secs(60)),
+            xfer: xfer::Xfer::default(),
             cmd_tx,
             rt,
-        })
+        };
+        st.files_startup()?;
+        Ok(st)
     }
 
     pub fn run(mut self, mut rx: mpsc::UnboundedReceiver<NCmd>, stop: tokio::sync::oneshot::Sender<()>) {
@@ -381,12 +390,16 @@ impl NodeState {
                     self.reply(conn, o);
                 }
             }
-            NCmd::HubUp { tx } => self.hub_up(tx)?,
+            NCmd::HubUp { tx, files } => {
+                self.xfer_reset(files)?;
+                self.hub_up(tx)?
+            }
             NCmd::HubFrame(f) => self.hub_frame(f)?,
             NCmd::HubDown => {
                 self.hub = HubStatus::Offline;
                 self.hub_tx = None;
                 self.inflight.clear();
+                self.xfer_reset(false)?;
                 for s in self.sessions.values_mut() {
                     s.fence = None;
                 }
@@ -409,6 +422,7 @@ impl NodeState {
                 }
                 self.tick();
                 self.fire_wakes()?;
+                self.xfer_tick()?;
                 self.pump()?;
             }
         }
@@ -568,6 +582,7 @@ impl NodeState {
         if self.hub != HubStatus::Ready || self.hub_tx.is_none() {
             return Ok(());
         }
+        self.next_download()?;
         let now_i = Instant::now();
         let mut st = self.db.prepare("SELECT id, kind, msg_id, body FROM outbox ORDER BY id LIMIT ?1")?;
         let rows: Vec<(i64, String, String, String)> =
@@ -584,7 +599,13 @@ impl NodeState {
             let frame = match kind.as_str() {
                 "submit" => {
                     let v: Value = serde_json::from_str(&body)?;
-                    let envelope: Amf = serde_json::from_value(v["envelope"].clone())?;
+                    let mut envelope: Amf = serde_json::from_value(v["envelope"].clone())?;
+                    match self.files_for_submit(&msg_id, &mut envelope)? {
+                        xfer::Files::Ready => {}
+                        // Hold the line until its files are on the hub (keeps per-pair order).
+                        xfer::Files::Wait => break,
+                        xfer::Files::Gone => continue,
+                    }
                     if serde_json::to_vec(&envelope)?.len() + FRAME_HEADROOM > MAX_FRAME {
                         // Can never be sent: give it a terminal outcome so later rows drain.
                         self.settle_submit(&msg_id, RemoteResult::Rejected { code: "TOO_LARGE".into(), msg: "message exceeds the frame limit".into() })?;
@@ -646,6 +667,12 @@ impl NodeState {
 
     /// Terminal outcome for a submit: update the cached result and drop the row together.
     fn settle_submit(&mut self, msg_id: &str, remote: RemoteResult) -> Result<()> {
+        let body: Option<String> = self.db.query_row("SELECT body FROM outbox WHERE kind='submit' AND msg_id=?1", params![msg_id], |r| r.get(0)).optional()?;
+        let hashes: Vec<String> = body
+            .and_then(|b| serde_json::from_str::<Value>(&b).ok())
+            .and_then(|v| serde_json::from_value::<Amf>(v["envelope"].clone()).ok())
+            .map(|e| agentlan_proto::amf::file_hashes(&e))
+            .unwrap_or_default();
         self.db.execute_batch("BEGIN IMMEDIATE")?;
         let r = (|| -> Result<()> {
             let cur: Option<String> = self.db.query_row("SELECT result FROM sent WHERE msg_id=?1", params![msg_id], |r| r.get(0)).optional()?;
@@ -663,6 +690,7 @@ impl NodeState {
                 return Err(e);
             }
         }
+        self.drop_snapshots(msg_id, &hashes);
         match self.envelope(msg_id) {
             Some(env) => self.activity("remote", Some(&env.from.agent), Some(&env), json!({"result": remote})),
             None => self.activity("remote", None, None, json!({"result": remote, "msgId": msg_id})),
@@ -813,7 +841,11 @@ impl NodeState {
                 }
                 self.settle_submit(&msg_id, RemoteResult::Accepted { count: remote })?
             }
-            HubToNode::Rejected { msg_id, code, msg } => self.settle_submit(&msg_id, RemoteResult::Rejected { code, msg })?,
+            HubToNode::Rejected { msg_id, code, msg } => {
+                if !(code == agentlan_proto::FILE_MISSING && self.file_missing(&msg_id)?) {
+                    self.settle_submit(&msg_id, RemoteResult::Rejected { code, msg })?
+                }
+            }
             HubToNode::Deliver { recipient, pair_seq, envelope } => {
                 if !self.profiles.iter().any(|p| p.agent_id == recipient) {
                     self.reload_profiles();
@@ -836,6 +868,7 @@ impl NodeState {
                 }
                 debug!("node: deliver {} to {recipient} (pair_seq {pair_seq})", envelope.id);
                 let fresh = self.store_inbox(&recipient, &envelope, true)?;
+                self.queue_downloads(&envelope)?;
                 if fresh {
                     self.notify(&recipient, &envelope)?;
                 }
@@ -859,8 +892,10 @@ impl NodeState {
                 self.push_all("hub", json!({"status": "error", "code": code, "msg": msg}));
             }
             HubToNode::Welcome { .. } | HubToNode::Enrolled { .. } | HubToNode::Ping { .. } | HubToNode::Pong { .. } => {}
-            // File transfer (§18): not handled yet, and no node announces `files` yet.
-            HubToNode::FileWant { .. } | HubToNode::FileStored { .. } | HubToNode::FileChunk { .. } | HubToNode::FileError { .. } => {}
+            HubToNode::FileWant { sha256, offset } => self.upload_want(sha256, offset)?,
+            HubToNode::FileStored { sha256 } => self.file_stored(sha256)?,
+            HubToNode::FileChunk { sha256, offset, data, size } => self.download_chunk(sha256, offset, data, size)?,
+            HubToNode::FileError { sha256, code, msg } => self.file_error(sha256, code, msg)?,
         }
         Ok(())
     }
@@ -1182,6 +1217,9 @@ impl NodeState {
         self.touch_live();
         self.flush_seen();
         self.expire_idle(true);
+        if let Err(e) = self.sweep_files() {
+            warn!("node: sweeping file copies failed: {e:#}");
+        }
         let cutoff = (now() - chrono::Duration::days(ACTIVITY_DAYS)).to_rfc3339();
         let ids: Vec<&str> = self.profiles.iter().map(|p| p.agent_id.as_str()).collect();
         let r = trim_history(&self.db, &cutoff, now().timestamp() / 3600 - 48).and_then(|n| {
@@ -1397,11 +1435,13 @@ impl NodeState {
             }
         };
         self.mark(agent, &env.id, DeliveryState::Surfaced)?;
+        let mut shown = serde_json::to_value(env)?;
+        self.local_files(&mut shown);
         let v = match &w.request {
             Some(r) => {
-                json!({"status": "replied", "sent": self.current_sent(r), "reply": env, "unread": self.unread_count(agent)?})
+                json!({"status": "replied", "sent": self.current_sent(r), "reply": shown, "unread": self.unread_count(agent)?})
             }
-            None => json!({"message": env, "unread": self.unread_count(agent)?}),
+            None => json!({"message": shown, "unread": self.unread_count(agent)?}),
         };
         slot.send(ok(w.req, v));
         Ok(true)
@@ -1609,8 +1649,14 @@ impl NodeState {
                     let mut st = self.db.prepare(sql)?;
                     st.query_map(params![p.agent_id, arg, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
                 };
-                let msgs: Vec<(String, Value, bool)> =
-                    rows.into_iter().map(|(mid, env, seen)| Ok((mid, serde_json::from_str(&env)?, seen))).collect::<Result<_>>()?;
+                let msgs: Vec<(String, Value, bool)> = rows
+                    .into_iter()
+                    .map(|(mid, env, seen)| {
+                        let mut v: Value = serde_json::from_str(&env)?;
+                        self.local_files(&mut v);
+                        Ok((mid, v, seen))
+                    })
+                    .collect::<Result<_>>()?;
                 let mut remaining = None;
                 if include_seen && msgs.len() as i64 == limit {
                     let (unseen, seen): (i64, i64) = self.db.query_row(
@@ -1690,7 +1736,9 @@ impl NodeState {
                 if let Some((mid, env)) = next {
                     self.mark(&p.agent_id, &mid, DeliveryState::Surfaced)?;
                     self.pump()?;
-                    return Ok(Some(json!({"message": serde_json::from_str::<Value>(&env)?, "unread": self.unread_count(&p.agent_id)?})));
+                    let mut v: Value = serde_json::from_str(&env)?;
+                    self.local_files(&mut v);
+                    return Ok(Some(json!({"message": v, "unread": self.unread_count(&p.agent_id)?})));
                 }
                 let t = timeout_ms.min(300_000);
                 self.waiters.push(Waiter { conn, req: req.id, agent: p.agent_id, deadline: Instant::now() + Duration::from_millis(t), in_reply_to, request: None });
@@ -2204,7 +2252,7 @@ impl NodeState {
             draft.thread_id = Some(orig.thread_id);
         }
         let from = From { agent: sender.agent_id.clone(), handle: Some(self.handle_of(&sender)), role: Some(sender.role.clone()), origin: Origin::Agent };
-        let env = draft.into_amf(from, DEFAULT_TTL_HOURS).map_err(|e| IpcErr("INVALID", e.to_string()))?;
+        let mut env = draft.into_amf(from, DEFAULT_TTL_HOURS).map_err(|e| IpcErr("INVALID", e.to_string()))?;
         if serde_json::to_vec(&env)?.len() + FRAME_HEADROOM > MAX_FRAME {
             return Err(IpcErr("TOO_LARGE", "message exceeds the frame limit".into()));
         }
@@ -2309,6 +2357,9 @@ impl NodeState {
             needs_remote = false; // a committed local pick skips the remote leg
         }
         let local_ids: Vec<String> = local.iter().map(|p| p.agent_id.clone()).collect();
+        // Attached files: opened and stamped by this node; local recipients keep the live path,
+        // and the hub's copy names each file by its base name only.
+        let (hub_env, leaving) = self.stamp_files(&mut env, needs_remote)?;
 
         // Direct sends: one canonical pair key, however the peer was addressed.
         let direct_peer: Option<String> = match &env.to {
@@ -2374,6 +2425,7 @@ impl NodeState {
             remote: if needs_remote { RemoteResult::Queued } else { RemoteResult::None },
             duplicate: false,
             client_id,
+            files: leaving,
         };
 
         // One transaction: message + local inbox rows + dedup record + budgets + deferred work.
@@ -2409,7 +2461,7 @@ impl NodeState {
             if needs_remote {
                 tx.execute(
                     "INSERT INTO outbox(kind, msg_id, body) VALUES('submit', ?1, ?2)",
-                    params![env.id, json!({"agentId": sender.agent_id, "envelope": env, "localRecipients": local_ids, "exclude": exclude}).to_string()],
+                    params![env.id, json!({"agentId": sender.agent_id, "envelope": hub_env, "localRecipients": local_ids, "exclude": exclude}).to_string()],
                 )?;
             }
             if !local_ids.is_empty() {

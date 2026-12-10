@@ -211,6 +211,9 @@ pub struct SendResult {
     /// The caller's retry key, if one was given (the wire id is derived from it per sender).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Attached files that leave this PC (copied for the server), by name (PROPOSAL §18.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

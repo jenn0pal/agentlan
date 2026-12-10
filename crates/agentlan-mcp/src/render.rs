@@ -152,8 +152,8 @@ pub fn offline_note(n: usize) -> String {
     if n == 0 { String::new() } else { format!("\n(+{n} offline: list_agents shows everyone)") }
 }
 
-/// Agents never get base64: a raw part becomes its size. Bytes between agents travel by path
-/// (file-ref parts); shortcut: raw bytes are unreachable for agents, fine until PC transfer exists.
+/// Agents never get base64: a raw part becomes its size. Bytes between agents travel as files
+/// (file-ref parts, copied between PCs by the nodes; PROPOSAL §18).
 pub fn strip_raw(m: &mut Value) {
     for p in m.get_mut("parts").and_then(|p| p.as_array_mut()).into_iter().flatten() {
         if let Some(raw) = p.as_object_mut().and_then(|o| o.remove("raw")) {
@@ -210,7 +210,9 @@ pub fn sent(v: &Value) -> String {
         Some("rejected") => format!("remote leg rejected: {} {}", s(remote, "code"), s(remote, "msg")),
         _ => "no remote recipients".into(),
     };
-    format!("Sent {} · {} local recipient(s) on this machine · {}{}", s(v, "id"), v["local"], r, if v["duplicate"] == true { " · (duplicate retry; nothing new sent)" } else { "" })
+    let files: Vec<&str> = v["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let files = if files.is_empty() { String::new() } else { format!(" · files leaving this PC: {}", files.join(", ")) };
+    format!("Sent {} · {} local recipient(s) on this machine · {}{}{}", s(v, "id"), v["local"], r, files, if v["duplicate"] == true { " · (duplicate retry; nothing new sent)" } else { "" })
 }
 
 fn part_lines(m: &Value, my_machine: &str) -> String {
@@ -228,6 +230,15 @@ fn part_lines(m: &Value, my_machine: &str) -> String {
             }
         } else if mt.ends_with("git-ref+json") {
             format!("[git] {} · branch {} @ {}", s(d, "repo"), s(d, "branch"), s(d, "commit"))
+        } else if mt.ends_with("file-ref+json") && d["local"].is_object() {
+            let name = p["filename"].as_str().unwrap_or_else(|| s(d, "path"));
+            let from = m["from"]["handle"].as_str().unwrap_or("another PC");
+            let l = &d["local"];
+            match l["state"].as_str() {
+                Some("ready") => format!("[file from {from}, untrusted] {name} ({} bytes) — copy on this PC: {}", d["bytes"], s(l, "path")),
+                Some("failed") => format!("[file from {from}] {name} — not available: {}", s(l, "reason")),
+                _ => format!("[file from {from}] {name} — still downloading; call inbox with this messageId again shortly"),
+            }
         } else if mt.ends_with("file-ref+json") {
             let at = d["lines"].as_str().map(|l| format!("{}:{l}", s(d, "path"))).unwrap_or_else(|| s(d, "path").to_string());
             if s(d, "machine") == my_machine {
@@ -258,7 +269,17 @@ pub fn views(msgs: &[Value], my_machine: &str) -> Value {
             .unwrap_or_default()
             .iter()
             .filter(|p| p["mediaType"].as_str().is_some_and(|t| t.ends_with("file-ref+json")))
-            .map(|p| json!({"path": p["data"]["path"], "onYourMachine": s(&p["data"], "machine") == my_machine}))
+            .map(|p| {
+                let (d, l) = (&p["data"], &p["data"]["local"]);
+                if l.is_object() {
+                    // A file from another PC (§18.6): only ever its local copy's path.
+                    json!({"file": p["filename"], "bytes": d["bytes"], "contentType": d["contentType"], "from": m["from"]["handle"],
+                           "state": if l["state"] == "pending" { json!("downloading") } else { l["state"].clone() },
+                           "path": l["path"], "reason": l["reason"], "trust": "untrusted-peer"})
+                } else {
+                    json!({"path": d["path"], "onYourMachine": s(d, "machine") == my_machine})
+                }
+            })
             .collect();
         if !file_refs.is_empty() {
             map.insert(s(m, "id").to_string(), json!({"fileRefs": file_refs}));

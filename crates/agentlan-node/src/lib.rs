@@ -3,6 +3,7 @@
 //! inboxes/outbox, and serves local clients over IPC.
 
 pub mod activity;
+pub mod files;
 mod ipc;
 mod link;
 pub mod netif;
