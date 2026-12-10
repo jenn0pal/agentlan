@@ -262,15 +262,16 @@ async fn refuse(conn: Stream, max: usize) {
 
 async fn handle(conn: Stream, cmd: mpsc::UnboundedSender<NCmd>, mut closing: watch::Receiver<()>) {
     let id = CONN.fetch_add(1, Ordering::Relaxed);
-    let conn = Arc::new(conn);
     let (tx, mut rx) = mpsc::channel::<IpcOut>(OUTBOUND_QUEUE);
     let kill = Arc::new(Notify::new());
     if cmd.send(NCmd::IpcOpen { conn: id, tx: tx.clone(), kill: kill.clone() }).is_err() {
         return;
     }
-    let wconn = conn.clone();
-    let mut writer = tokio::spawn(async move {
-        let mut w = &*wconn;
+    // Replies go out while requests come in, both inside this one task: when it ends or is
+    // dropped (the server's stop deadline), the connection closes, with nothing left
+    // running on its own.
+    let writing = async {
+        let mut w = &conn;
         while let Some(out) = rx.recv().await {
             let mut line = match serde_json::to_vec(&out) {
                 Ok(l) => l,
@@ -281,61 +282,61 @@ async fn handle(conn: Stream, cmd: mpsc::UnboundedSender<NCmd>, mut closing: wat
                 break;
             }
         }
-    });
-    let mut rd = BufReader::new(&*conn);
-    let mut line = String::new();
-    let mut killed = false;
-    loop {
-        line.clear();
-        tokio::select! {
-            // Cut off by the node (a stuck client), or the node is stopping.
-            _ = kill.notified() => {
-                killed = true;
-                break;
-            }
-            _ = closing.changed() => break,
-            r = rd.read_line(&mut line) => match r {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-        if line.len() > MAX_LINE {
-            let _ = tx.try_send(err(0, "TOO_LARGE", "request line too large"));
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<IpcRequest>(trimmed) {
-            Ok(req) => {
-                if cmd.send(NCmd::Ipc { conn: id, req }).is_err() {
-                    break;
+    };
+    tokio::pin!(writing);
+    // Read requests until EOF, the node cuts this client off (true) or the node stops.
+    let reading = async {
+        let mut rd = BufReader::new(&conn);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            tokio::select! {
+                _ = kill.notified() => return true,
+                _ = closing.changed() => return false,
+                r = rd.read_line(&mut line) => match r {
+                    Ok(0) | Err(_) => return false,
+                    Ok(_) => {}
                 }
             }
-            Err(e) => {
-                let rid = serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| v.get("id").and_then(|i| i.as_u64())).unwrap_or(0);
-                let _ = tx.try_send(err(rid, "BAD_REQUEST", &e.to_string()));
+            if line.len() > MAX_LINE {
+                let _ = tx.try_send(err(0, "TOO_LARGE", "request line too large"));
+                return false;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<IpcRequest>(trimmed) {
+                Ok(req) => {
+                    if cmd.send(NCmd::Ipc { conn: id, req }).is_err() {
+                        return false;
+                    }
+                }
+                Err(e) => {
+                    let rid = serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| v.get("id").and_then(|i| i.as_u64())).unwrap_or(0);
+                    let _ = tx.try_send(err(rid, "BAD_REQUEST", &e.to_string()));
+                }
             }
         }
-    }
+    };
+    // Writing ends first only when the client can't be written to any more.
+    let (killed, broken) = tokio::select! {
+        k = reading => (k, false),
+        _ = &mut writing => (false, true),
+    };
     let _ = cmd.send(NCmd::IpcClose { conn: id });
     drop(tx);
-    if killed {
-        writer.abort();
+    if killed || broken {
+        return;
     }
     // Deliver the replies already queued, then close. Once the node is stopping, a client
-    // that doesn't read gets DRAIN, not forever. Either way the writer, which also owns
-    // the connection, is joined here and never left running on its own.
+    // that doesn't read gets DRAIN, not forever.
     tokio::select! {
-        _ = &mut writer => {}
+        _ = &mut writing => {}
         _ = async {
             let _ = closing.changed().await;
             tokio::time::sleep(DRAIN).await;
-        } => {
-            writer.abort();
-            let _ = (&mut writer).await;
-        }
+        } => {}
     }
 }
 
