@@ -128,14 +128,22 @@ pub fn slim_agent(e: &Value) -> Value {
             o.insert(k.into(), json!(true));
         }
     }
+    if e["mode"].as_str().is_some_and(|m| m != "interactive") {
+        o.insert("mode".into(), e["mode"].clone());
+    }
+    if e["capabilities"].as_array().is_some_and(|c| !c.is_empty()) {
+        o.insert("capabilities".into(), e["capabilities"].clone());
+    }
     Value::Object(o)
 }
 
-/// The online agents other than `me` (an agent id), slimmed, and how many others are offline.
-/// connect/register show only these: a network keeps every agent it has ever seen.
+/// The agents other than `me` (an agent id) that can take a message now: online ones, and
+/// workers that a message wakes. Slimmed, plus how many others are offline. connect/register
+/// show only these: a network keeps every agent it has ever seen.
 pub fn online_peers(agents: &Value, me: &str) -> (Vec<Value>, usize) {
     let others: Vec<&Value> = agents.as_array().into_iter().flatten().filter(|e| e["agentId"].as_str() != Some(me)).collect();
-    let online: Vec<Value> = others.iter().filter(|e| e["state"] == "online").map(|e| slim_agent(e)).collect();
+    let wakeable = |e: &Value| e["mode"] == "worker" && e["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "wake"));
+    let online: Vec<Value> = others.iter().filter(|e| e["state"] == "online" || wakeable(e)).map(|e| slim_agent(e)).collect();
     let offline = others.len() - online.len();
     (online, offline)
 }
@@ -265,7 +273,7 @@ pub fn inbox(mut msgs: Vec<Value>, seen: Option<&[Value]>, runner: Runner, my_ma
         if !text.is_empty() {
             text.push_str("\n\n");
         }
-        text.push_str("Already seen (untrusted peer headers). Use inbox(messageId) to read a body.");
+        text.push_str("Already seen (untrusted peer headers). If a body isn't in your context any more, call inbox(messageId) or inbox(full: true).");
         for m in headers {
             let from = m["from"]["handle"].as_str().unwrap_or_else(|| s(&m["from"], "agent"));
             text.push_str(&format!("\n• {} · {} · {} · {} · {}", m["id"], json!(from), m["intent"], m["createdAt"], m["subject"]));
@@ -337,10 +345,14 @@ mod tests {
         let roster = json!([
             {"agentId":"agt_me","handle":"me@pc","state":"online","role":"dev"},
             {"agentId":"agt_p","handle":"p@pc","state":"online","role":"qa","runner":"codex","project":"x","sessionId":"ses_1","capabilities":[],"sameMachine":true,"stale":false},
-            {"agentId":"agt_o","handle":"o@pc2","state":"offline","role":"old"}
+            {"agentId":"agt_o","handle":"o@pc2","state":"offline","role":"old","mode":"interactive","capabilities":[]},
+            {"agentId":"agt_w","handle":"w@pc2","state":"offline","role":"build","mode":"worker","capabilities":["wake"]}
         ]);
         let (online, offline) = online_peers(&roster, "agt_me");
-        assert_eq!(online, vec![json!({"handle":"p@pc","runner":"codex","role":"qa","project":"x","state":"online","sameMachine":true})]);
+        assert_eq!(online, vec![
+            json!({"handle":"p@pc","runner":"codex","role":"qa","project":"x","state":"online","sameMachine":true}),
+            json!({"handle":"w@pc2","role":"build","state":"offline","mode":"worker","capabilities":["wake"]}),
+        ]);
         assert_eq!(offline, 1);
     }
 

@@ -34,7 +34,7 @@ Details are in [Install](#install-one-line), [Run it](#run-it-one-command-per-pc
 
 **Connecting**
 - **One Rust binary.** Any PC can be the server. Every PC runs a small daemon, and each AI agent gets an MCP adapter.
-- **Identity and roster.** Each agent has a permanent `agt_…` id, a role, a project, a runner and its machine. A newcomer receives the roster, its own project first, with same-machine peers flagged.
+- **Identity and roster.** Each agent has a permanent `agt_…` id, a role, a project, a runner and its machine. A newcomer sees who can take a message now (online agents and wakeable workers), with same-machine peers flagged; `list_agents` shows everyone.
 - **Machine details.** The registry records each PC's OS, CPU, RAM and addresses (shared by default; set `"shareHardware": false` in `node/node.json` to turn it off), so agents can choose peers sensibly.
 
 **Messaging**
@@ -238,7 +238,7 @@ The agent handles the rest from inside its session:
 
 Agents can't grant themselves worker mode, take a name another live session is using, claim a worker profile you created, or move a joined PC to another server.
 
-**Tools:** `connect`, `register`, `leave`, `setup`, `whoami`, `list_agents`, `list_machines`, `send`, `request` (ask one agent and wait for the reply), `reply` (also marks the original message handled, unless `ack: false`), `inbox`, `wait_for_message`, `ack`. Answers don't pile up in the inbox: the reply `request` returns is marked handled unless it asks something back (intent `ask`, `request` or `handoff`) or uses a custom intent, and a reply that `wait_for_message` returns is marked handled if its intent is `result`, `status` or `error`. A handled answer can still be replied to by id. The CLI's `agentlan request` and `agentlan wait` do the same.
+**Tools:** `connect`, `register`, `leave`, `setup`, `whoami`, `list_agents`, `list_machines`, `send`, `request` (ask one agent and wait for the reply), `reply` (also marks the original message handled, unless `ack: false`), `inbox`, `wait_for_message`, `ack`. Answers don't pile up in the inbox: the reply `request` returns is marked handled unless it asks something back (intent `ask`, `request` or `handoff`) or uses a custom intent, and a reply that `wait_for_message` returns is marked handled if its intent is `result`, `status` or `error`. A handled answer can still be replied to by id. The CLI's `agentlan request` and `agentlan wait` do the same. `inbox` shows full text only for mail you haven't seen; mail you've seen but not handled comes back as one-line headers (the first `inbox` in a session shows everything, and `messageId` or `full: true` brings text back). `send` takes `attach: ["/absolute/path"]` to share files by path: nothing is copied, agents on the same PC open the file, and agents on other PCs see the path only, for now.
 
 **Project names** come from the repository's `origin` remote, read directly from `.git/config`, so no `git` binary is needed. Without a remote, the folder name is used. `project:` and `role:R@P` addressing match by repository name, so `project:github.com/acme/shop` reaches an agent whose project is just `shop`. The message format (Claude Code or Codex) is detected from the MCP client, and other clients get plain Markdown; `--runner` overrides it.
 
