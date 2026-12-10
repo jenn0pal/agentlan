@@ -1529,7 +1529,6 @@ Binary data travels inside the existing JSON frames as base64, in **chunks of 25
   - download on demand for large files;
   - higher limits;
   - progress in the dashboard;
-  - a same-PC copy at send time (open question 4).
 - **Not planned:** direct PC-to-PC links, directories, live streaming.
 
 ### 18.12 Decisions (the user, 2026-12-10)
