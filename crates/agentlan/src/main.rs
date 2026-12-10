@@ -707,14 +707,10 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                 return Ok(());
             }
             call(home, IpcOp::Shutdown).await?;
-            for _ in 0..50 {
-                if !agentlan_node::is_running(home).await {
-                    println!("✓ node stopped");
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            if !agentlan_node::wait_stopped(home, Duration::from_secs(5)).await {
+                bail!("the node did not stop");
             }
-            bail!("the node did not stop");
+            println!("✓ node stopped");
         }
         Cmd::Agent { cmd } => match cmd {
             AgentCmd::Add { name, role, project, runner, mode } => {

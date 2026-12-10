@@ -10,7 +10,8 @@ use anyhow::{Result, bail};
 use interprocess::local_socket::tokio::{Listener, Stream, prelude::*};
 use interprocess::local_socket::ListenerOptions;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::state::NCmd;
 
@@ -23,6 +24,10 @@ const MAX_REFUSING: usize = 32;
 const REFUSE_WAIT: Duration = Duration::from_secs(2);
 const OUTBOUND_QUEUE: usize = 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+/// How long a stopping node waits for its client connections to close before dropping them.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+/// At stop, how long a connection gets to deliver the replies already queued for it.
+const DRAIN: Duration = Duration::from_secs(1);
 static CONN: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
@@ -184,35 +189,45 @@ pub fn listen(home: &Path) -> Result<Listener> {
     }
 }
 
-pub async fn serve(listener: Listener, cmd: mpsc::UnboundedSender<NCmd>) -> Result<()> {
-    serve_with(listener, cmd, MAX_CONNECTIONS).await
+pub async fn serve(listener: Listener, cmd: mpsc::UnboundedSender<NCmd>, stop: oneshot::Receiver<()>) -> Result<()> {
+    serve_with(listener, cmd, MAX_CONNECTIONS, stop).await
 }
 
-async fn serve_with(listener: Listener, cmd: mpsc::UnboundedSender<NCmd>, max: usize) -> Result<()> {
+/// Serve clients until `stop`, then close every client connection and wait until they're
+/// closed. The node lets go of node.lock only after this returns, so whoever waits for that
+/// lock knows no client still talks to this node.
+async fn serve_with(listener: Listener, cmd: mpsc::UnboundedSender<NCmd>, max: usize, mut stop: oneshot::Receiver<()>) -> Result<()> {
     let slots = Arc::new(Semaphore::new(max));
     let refusing = Arc::new(Semaphore::new(MAX_REFUSING));
+    let mut conns = JoinSet::new();
+    // Dropped at stop: every connection handler sees it and closes its connection.
+    let (closing_tx, closing) = watch::channel(());
     loop {
-        let conn = match listener.accept().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("node: ipc accept failed: {e}");
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
-                continue;
-            }
+        let conn = tokio::select! {
+            _ = &mut stop => break,
+            Some(_) = conns.join_next(), if !conns.is_empty() => continue,
+            c = listener.accept() => match c {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!("node: ipc accept failed: {e}");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            },
         };
         match slots.clone().try_acquire_owned() {
             Ok(permit) => {
-                let cmd = cmd.clone();
-                tokio::spawn(async move {
+                let (cmd, closing) = (cmd.clone(), closing.clone());
+                conns.spawn(async move {
                     let _permit = permit;
-                    handle(conn, cmd).await;
+                    handle(conn, cmd, closing).await;
                 });
             }
             Err(_) => {
                 tracing::warn!("node: {max} IPC connections open; turning a new client away");
                 // Answer its first request (so it sees why) unless too many are being refused.
                 if let Ok(r) = refusing.clone().try_acquire_owned() {
-                    tokio::spawn(async move {
+                    conns.spawn(async move {
                         let _r = r;
                         let _ = tokio::time::timeout(REFUSE_WAIT, refuse(conn, max)).await;
                     });
@@ -220,6 +235,13 @@ async fn serve_with(listener: Listener, cmd: mpsc::UnboundedSender<NCmd>, max: u
             }
         }
     }
+    drop(listener);
+    drop(closing_tx);
+    if tokio::time::timeout(STOP_WAIT, async { while conns.join_next().await.is_some() {} }).await.is_err() {
+        tracing::warn!("node: some IPC connections didn't close in time; dropping them");
+        conns.shutdown().await;
+    }
+    Ok(())
 }
 
 /// Reply BUSY to a turned-away client's first request, then close.
@@ -238,17 +260,18 @@ async fn refuse(conn: Stream, max: usize) {
     }
 }
 
-async fn handle(conn: Stream, cmd: mpsc::UnboundedSender<NCmd>) {
+async fn handle(conn: Stream, cmd: mpsc::UnboundedSender<NCmd>, mut closing: watch::Receiver<()>) {
     let id = CONN.fetch_add(1, Ordering::Relaxed);
-    let conn = Arc::new(conn);
     let (tx, mut rx) = mpsc::channel::<IpcOut>(OUTBOUND_QUEUE);
     let kill = Arc::new(Notify::new());
     if cmd.send(NCmd::IpcOpen { conn: id, tx: tx.clone(), kill: kill.clone() }).is_err() {
         return;
     }
-    let wconn = conn.clone();
-    let writer = tokio::spawn(async move {
-        let mut w = &*wconn;
+    // Replies go out while requests come in, both inside this one task: when it ends or is
+    // dropped (the server's stop deadline), the connection closes, with nothing left
+    // running on its own.
+    let writing = async {
+        let mut w = &conn;
         while let Some(out) = rx.recv().await {
             let mut line = match serde_json::to_vec(&out) {
                 Ok(l) => l,
@@ -259,48 +282,62 @@ async fn handle(conn: Stream, cmd: mpsc::UnboundedSender<NCmd>) {
                 break;
             }
         }
-    });
-    let mut rd = BufReader::new(&*conn);
-    let mut line = String::new();
-    let mut killed = false;
-    loop {
-        line.clear();
-        tokio::select! {
-            _ = kill.notified() => {
-                killed = true;
-                break;
-            }
-            r = rd.read_line(&mut line) => match r {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-        if line.len() > MAX_LINE {
-            let _ = tx.try_send(err(0, "TOO_LARGE", "request line too large"));
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<IpcRequest>(trimmed) {
-            Ok(req) => {
-                if cmd.send(NCmd::Ipc { conn: id, req }).is_err() {
-                    break;
+    };
+    tokio::pin!(writing);
+    // Read requests until EOF, the node cuts this client off (true) or the node stops.
+    let reading = async {
+        let mut rd = BufReader::new(&conn);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            tokio::select! {
+                _ = kill.notified() => return true,
+                _ = closing.changed() => return false,
+                r = rd.read_line(&mut line) => match r {
+                    Ok(0) | Err(_) => return false,
+                    Ok(_) => {}
                 }
             }
-            Err(e) => {
-                let rid = serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| v.get("id").and_then(|i| i.as_u64())).unwrap_or(0);
-                let _ = tx.try_send(err(rid, "BAD_REQUEST", &e.to_string()));
+            if line.len() > MAX_LINE {
+                let _ = tx.try_send(err(0, "TOO_LARGE", "request line too large"));
+                return false;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<IpcRequest>(trimmed) {
+                Ok(req) => {
+                    if cmd.send(NCmd::Ipc { conn: id, req }).is_err() {
+                        return false;
+                    }
+                }
+                Err(e) => {
+                    let rid = serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| v.get("id").and_then(|i| i.as_u64())).unwrap_or(0);
+                    let _ = tx.try_send(err(rid, "BAD_REQUEST", &e.to_string()));
+                }
             }
         }
-    }
+    };
+    // Writing ends first only when the client can't be written to any more.
+    let (killed, broken) = tokio::select! {
+        k = reading => (k, false),
+        _ = &mut writing => (false, true),
+    };
     let _ = cmd.send(NCmd::IpcClose { conn: id });
     drop(tx);
-    if killed {
-        writer.abort();
+    if killed || broken {
+        return;
     }
-    let _ = writer.await;
+    // Deliver the replies already queued, then close. Once the node is stopping, a client
+    // that doesn't read gets DRAIN, not forever.
+    tokio::select! {
+        _ = &mut writing => {}
+        _ = async {
+            let _ = closing.changed().await;
+            tokio::time::sleep(DRAIN).await;
+        } => {}
+    }
 }
 
 fn err(id: u64, code: &str, msg: &str) -> IpcOut {
@@ -390,7 +427,8 @@ mod tests {
         let listener = listen(&home).unwrap();
         let name = || crate::ipc_name(&home).unwrap();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let srv = tokio::spawn(serve_with(listener, cmd_tx, 1));
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let srv = tokio::spawn(serve_with(listener, cmd_tx, 1, stop_rx));
         let next_cmd = async |rx: &mut mpsc::UnboundedReceiver<NCmd>| tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
 
         let first = Stream::connect(name()).await.unwrap();
@@ -412,6 +450,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stopped_node_has_closed_every_client_connection() {
+        let home = std::env::temp_dir().join(format!("agl-ipc-stop-{}", std::process::id()));
+        std::fs::create_dir_all(crate::node_dir(&home)).unwrap();
+        let listener = listen(&home).unwrap();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let srv = tokio::spawn(serve_with(listener, cmd_tx, 4, stop_rx));
+        let client = Stream::connect(crate::ipc_name(&home).unwrap()).await.unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv()).await.unwrap().unwrap(), NCmd::IpcOpen { .. }));
+        // Nobody cuts this client off (like one that connected while the node was already
+        // stopping): stopping alone must close it, well before STOP_WAIT runs out.
+        let t = std::time::Instant::now();
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv).await.unwrap().unwrap().unwrap();
+        assert!(t.elapsed() < STOP_WAIT, "closed the connection, didn't wait for the timeout");
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(1), BufReader::new(&client).read_line(&mut line)).await;
+        // A closed named pipe can read as an error rather than end of stream on Windows.
+        assert!(matches!(n, Ok(Ok(0) | Err(_))), "the client sees the node gone: {n:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
     async fn ipc_handle_exits_when_kill_notified() {
         let home = std::env::temp_dir().join(format!("agl-ipc-kill-{}", std::process::id()));
         std::fs::create_dir_all(crate::node_dir(&home)).unwrap();
@@ -419,9 +480,10 @@ mod tests {
         let name = crate::ipc_name(&home).unwrap();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
+        let (_closing, closing) = watch::channel(());
         let srv = tokio::spawn(async move {
             let conn = listener.accept().await.unwrap();
-            handle(conn, cmd_tx).await;
+            handle(conn, cmd_tx, closing).await;
         });
         let _client = Stream::connect(name).await.unwrap();
 
