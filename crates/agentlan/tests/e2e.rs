@@ -990,6 +990,7 @@ fn agy_hooks_inject_only_new_mail() {
     wait_until("both nodes ready", T, || e.status("n1")["hub"] == "ready" && e.status("n2")["hub"] == "ready");
     let ss = agy_hook(&e, "n1", "session-start", "helper", "c1");
     assert!(msg(&ss).contains("you are helper@pc-one"), "{ss}");
+    assert!(!msg(&ss).contains("reviewer@pc-two"), "no peer labels in a system message: {ss}");
     assert_eq!(agy_hook(&e, "n1", "pre-invocation", "helper", "c1"), none, "no mail → nothing injected");
 
     e.run("n2", &["send", "--as", "reviewer", "@helper@pc-one", "body text", "--subject", "SECRET-SUBJECT", "--intent", "request"]);
