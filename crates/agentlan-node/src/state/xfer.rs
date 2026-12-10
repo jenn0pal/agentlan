@@ -464,3 +464,103 @@ impl NodeState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{mail, test_state};
+    use super::*;
+    use agentlan_proto::amf::Part;
+
+    /// A link to a hub that announced `files`; returns what the node sends it.
+    fn link(st: &mut NodeState) -> mpsc::Receiver<NodeToHub> {
+        let (tx, rx) = mpsc::channel(16);
+        st.hub_tx = Some(tx);
+        st.hub = HubStatus::Ready;
+        st.xfer.hub_files = true;
+        rx
+    }
+
+    fn attached(path: &Path) -> Amf {
+        let mut env = mail("msg_f");
+        env.parts.push(Part {
+            data: Some(json!({"path": path.to_str().unwrap(), "attach": true, "sha256": "f".repeat(64)})),
+            media_type: Some(MT_FILE_REF.into()),
+            ..Default::default()
+        });
+        env
+    }
+
+    #[tokio::test]
+    async fn a_hub_can_only_pull_files_this_node_offered() {
+        let (mut st, home) = test_state("xfer-want");
+        let mut rx = link(&mut st);
+        st.upload_want("a".repeat(64), 0).unwrap();
+        match rx.try_recv() {
+            Ok(NodeToHub::FileError { code, .. }) => assert_eq!(code, FILE_NOT_ALLOWED),
+            other => panic!("expected FileError, got {other:?}"),
+        }
+        // A hub that didn't announce `files` gets no file frame at all.
+        st.xfer.hub_files = false;
+        st.upload_want("a".repeat(64), 0).unwrap();
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn a_send_that_stays_on_this_pc_makes_no_copy() {
+        let (st, home) = test_state("xfer-stamp");
+        let src = std::env::temp_dir().join(format!("agl-xfer-src-{}.txt", std::process::id()));
+        std::fs::write(&src, b"hello").unwrap();
+        // Same PC only: the receiver opens the original; the client's digest is dropped.
+        let mut env = attached(&src);
+        let (_, leaving) = st.stamp_files(&mut env, false).ok().unwrap();
+        assert!(leaving.is_empty());
+        assert!(env.parts[0].data.as_ref().unwrap().get("sha256").is_none(), "{:?}", env.parts[0]);
+        assert!(!st.outgoing().exists());
+        // May leave this PC: one copy named by its digest, and other PCs see only the base name.
+        let mut env = attached(&src);
+        let (hub, leaving) = st.stamp_files(&mut env, true).ok().unwrap();
+        let sha = env.parts[0].data.as_ref().unwrap()["sha256"].as_str().unwrap().to_string();
+        assert_ne!(sha, "f".repeat(64), "the node's own digest, not the client's");
+        assert_eq!(std::fs::read(st.outgoing().join(&sha)).unwrap(), b"hello");
+        assert_eq!(leaving, vec![src.file_name().unwrap().to_string_lossy().into_owned()]);
+        assert_eq!(env.parts[0].data.as_ref().unwrap()["path"], src.to_str().unwrap());
+        assert_eq!(hub.parts[0].data.as_ref().unwrap()["path"], src.file_name().unwrap().to_str().unwrap());
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_download_leaves_no_file() {
+        let (mut st, home) = test_state("xfer-bad");
+        let mut rx = link(&mut st);
+        let sha = "0".repeat(64);
+        st.db.execute("INSERT INTO files(sha256, size, state, at) VALUES(?1, 5, 'pending', ?2)", params![sha, now().to_rfc3339()]).unwrap();
+        // Tried twice, then given up; the bytes never reach the store.
+        for _ in 0..2 {
+            st.next_download().unwrap();
+            assert!(matches!(rx.try_recv(), Ok(NodeToHub::FileWant { offset: 0, .. })));
+            st.download_chunk(sha.clone(), 0, BASE64.encode(b"hello"), 5).unwrap();
+        }
+        let state: String = st.db.query_row("SELECT state FROM files WHERE sha256=?1", params![sha], |r| r.get(0)).unwrap();
+        assert_eq!(state, "failed");
+        let left: Vec<_> = std::fs::read_dir(st.files_dir()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from(".partial")]);
+        assert_eq!(std::fs::read_dir(st.files_dir().join(".partial")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn received_files_stop_at_the_store_limit() {
+        let (mut st, home) = test_state("xfer-full");
+        let mut rx = link(&mut st);
+        let at = now().to_rfc3339();
+        st.db.execute("INSERT INTO files(sha256, size, state, at) VALUES(?1, ?2, 'ready', ?3)", params!["1".repeat(64), (NODE_FILES_TOTAL - 10) as i64, at]).unwrap();
+        st.db.execute("INSERT INTO files(sha256, size, state, at) VALUES(?1, 100, 'pending', ?2)", params!["2".repeat(64), at]).unwrap();
+        st.next_download().unwrap();
+        assert!(rx.try_recv().is_err(), "nothing requested");
+        let reason: String = st.db.query_row("SELECT reason FROM files WHERE sha256=?1", params!["2".repeat(64)], |r| r.get(0)).unwrap();
+        assert!(reason.contains("store full"), "{reason}");
+        let _ = std::fs::remove_dir_all(home);
+    }
+}

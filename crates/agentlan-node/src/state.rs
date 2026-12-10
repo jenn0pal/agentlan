@@ -2613,7 +2613,7 @@ fn trim_history(db: &Connection, cutoff: &str, hour_floor: i64) -> Result<usize>
 mod tests {
     use super::*;
 
-    fn test_state(tag: &str) -> (NodeState, PathBuf) {
+    pub(super) fn test_state(tag: &str) -> (NodeState, PathBuf) {
         let home = std::env::temp_dir().join(format!("agl-state-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(crate::node_dir(&home)).unwrap();
@@ -2633,7 +2633,7 @@ mod tests {
         (st, home)
     }
 
-    fn mail(id: &str) -> Amf {
+    pub(super) fn mail(id: &str) -> Amf {
         serde_json::from_value(json!({
             "amf": "1", "id": id, "threadId": id, "from": {"agent": "agt_sender", "origin": "agent"}, "to": {"kind": "agent", "agent": "agt_me"},
             "intent": "inform", "createdAt": now(), "expiresAt": now() + chrono::Duration::hours(1),
