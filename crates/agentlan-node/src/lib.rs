@@ -312,6 +312,17 @@ pub async fn ensure_running(home: &Path) -> Result<bool> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        // Windows passes every inheritable handle to a child, so the node would keep this
+        // process's stdio open, e.g. a pipe capturing `agentlan node restart`'s output,
+        // which then never ends. Its own stdio is set above; it needs none of ours.
+        {
+            use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+            use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+            for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: only clears a flag on this process's own handles; harmless if one is missing.
+                unsafe { SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0) };
+            }
+        }
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB);
         if cmd.spawn().is_err() {
             // The host's job object doesn't allow breakaway: the node still runs, but
