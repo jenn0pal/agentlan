@@ -378,7 +378,7 @@ impl NodeCheck {
                 "This PC's AgentLAN node is still running {v} (this is {me}). It runs inside `agentlan up`, so restart `agentlan up` to update it."
             )),
             NodeCheck::Outdated { running: Some(v), with_hub: false } => Some(format!(
-                "This PC's AgentLAN node is still running {v} (this is {me}) and is in use, so it wasn't restarted. Once other AgentLAN sessions are closed, run `agentlan node stop`; it starts again on the next connect."
+                "This PC's AgentLAN node is still running {v} (this is {me}) and is in use, so it wasn't restarted. Run `agentlan node restart` to switch now (sessions reconnect on their next call), or `agentlan node stop` once other AgentLAN sessions are closed."
             )),
             NodeCheck::Outdated { running: None, .. } => Some(format!(
                 "This PC's AgentLAN node is an older version than this {me} (from before nodes reported their version). Once other AgentLAN sessions are closed, run `agentlan node stop` (and restart `agentlan up` if this PC is the server)."
