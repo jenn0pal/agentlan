@@ -26,6 +26,8 @@ const OUTBOUND_QUEUE: usize = 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
 /// How long a stopping node waits for its client connections to close before dropping them.
 const STOP_WAIT: Duration = Duration::from_secs(2);
+/// At stop, how long a connection gets to deliver the replies already queued for it.
+const DRAIN: Duration = Duration::from_secs(1);
 static CONN: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
@@ -225,7 +227,7 @@ async fn serve_with(listener: Listener, cmd: mpsc::UnboundedSender<NCmd>, max: u
                 tracing::warn!("node: {max} IPC connections open; turning a new client away");
                 // Answer its first request (so it sees why) unless too many are being refused.
                 if let Ok(r) = refusing.clone().try_acquire_owned() {
-                    tokio::spawn(async move {
+                    conns.spawn(async move {
                         let _r = r;
                         let _ = tokio::time::timeout(REFUSE_WAIT, refuse(conn, max)).await;
                     });
@@ -267,7 +269,7 @@ async fn handle(conn: Stream, cmd: mpsc::UnboundedSender<NCmd>, mut closing: wat
         return;
     }
     let wconn = conn.clone();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut w = &*wconn;
         while let Some(out) = rx.recv().await {
             let mut line = match serde_json::to_vec(&out) {
@@ -291,10 +293,7 @@ async fn handle(conn: Stream, cmd: mpsc::UnboundedSender<NCmd>, mut closing: wat
                 killed = true;
                 break;
             }
-            _ = closing.changed() => {
-                killed = true;
-                break;
-            }
+            _ = closing.changed() => break,
             r = rd.read_line(&mut line) => match r {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
@@ -325,7 +324,19 @@ async fn handle(conn: Stream, cmd: mpsc::UnboundedSender<NCmd>, mut closing: wat
     if killed {
         writer.abort();
     }
-    let _ = writer.await;
+    // Deliver the replies already queued, then close. Once the node is stopping, a client
+    // that doesn't read gets DRAIN, not forever. Either way the writer, which also owns
+    // the connection, is joined here and never left running on its own.
+    tokio::select! {
+        _ = &mut writer => {}
+        _ = async {
+            let _ = closing.changed().await;
+            tokio::time::sleep(DRAIN).await;
+        } => {
+            writer.abort();
+            let _ = (&mut writer).await;
+        }
+    }
 }
 
 fn err(id: u64, code: &str, msg: &str) -> IpcOut {

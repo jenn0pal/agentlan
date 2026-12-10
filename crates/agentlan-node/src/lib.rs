@@ -450,7 +450,9 @@ pub async fn refresh_outdated(home: &Path) -> NodeCheck {
     if r["stopping"] != true {
         return outdated;
     }
-    wait_stopped(home, Duration::from_secs(5)).await;
+    if !wait_stopped(home, Duration::from_secs(5)).await {
+        return NodeCheck::Failed { from: running, error: "the old node didn't stop within 5 seconds".into() };
+    }
     if let Err(e) = ensure_running(home).await {
         tracing::warn!("node: stopped the outdated node ({running}) but couldn't start it again: {e:#}");
         return NodeCheck::Failed { from: running, error: format!("{e:#}") };
@@ -765,7 +767,16 @@ pub async fn run_opts(home: &Path, opts: RunOpts) -> Result<()> {
     ensure_private_dir(&dir)?;
     let key = StaticKey::load(&dir.join("node.key"))?;
     // One node per home: hold an OS lock for the life of the process (before touching the socket).
-    let _lock = lock_file(&dir.join("node.lock")).context("another `agentlan node run` is already using this directory")?;
+    // Retry for a moment: a node that's stopping holds the lock until its clients are gone
+    // (up to ~2 s), and `wait_stopped` takes it for an instant to check.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let _lock = loop {
+        match lock_file(&dir.join("node.lock")) {
+            Ok(f) => break f,
+            Err(_) if std::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e) => return Err(e.context("another `agentlan node run` is already using this directory")),
+        }
+    };
     let db = agentlan_store::open(&dir.join("node.db"))?;
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<state::NCmd>();
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<link::LinkCtl>();
