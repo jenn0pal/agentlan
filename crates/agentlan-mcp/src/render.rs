@@ -47,8 +47,13 @@ fn escape_body(t: &str) -> String {
 pub fn instructions(att: &Value, runner: Runner) -> String {
     let a = &att["agent"];
     let mut peers = String::new();
+    let mut offline = 0;
     for e in att["roster"].as_array().cloned().unwrap_or_default() {
         if e["handle"] == a["handle"] {
+            continue;
+        }
+        if e["state"] != "online" {
+            offline += 1;
             continue;
         }
         peers.push_str(&format!(
@@ -72,7 +77,7 @@ pub fn instructions(att: &Value, runner: Runner) -> String {
         a["project"].as_str().unwrap_or("-"),
         s(att, "alias"),
         s(att, "hub"),
-        if peers.is_empty() { " (none yet)".to_string() } else { peers },
+        if peers.is_empty() { " (none online)".to_string() } else { peers } + &offline_note(offline),
         runner.key()
     )
 }
@@ -108,6 +113,45 @@ pub fn whoami(v: &Value) -> String {
         s(v, "hub"),
         if v["provisional"] == true { " · session provisional (not yet confirmed by the server)" } else { "" }
     )
+}
+
+/// What a model needs about an agent; the node keeps the full record.
+pub fn slim_agent(e: &Value) -> Value {
+    let mut o = serde_json::Map::new();
+    for k in ["handle", "runner", "role", "project", "description", "state", "readiness"] {
+        if let Some(v) = e.get(k).filter(|v| v.as_str().is_some_and(|s| !s.is_empty())) {
+            o.insert(k.into(), v.clone());
+        }
+    }
+    for k in ["sameMachine", "stale"] {
+        if e[k] == true {
+            o.insert(k.into(), json!(true));
+        }
+    }
+    Value::Object(o)
+}
+
+/// The online agents other than `me` (an agent id), slimmed, and how many others are offline.
+/// connect/register show only these: a network keeps every agent it has ever seen.
+pub fn online_peers(agents: &Value, me: &str) -> (Vec<Value>, usize) {
+    let others: Vec<&Value> = agents.as_array().into_iter().flatten().filter(|e| e["agentId"].as_str() != Some(me)).collect();
+    let online: Vec<Value> = others.iter().filter(|e| e["state"] == "online").map(|e| slim_agent(e)).collect();
+    let offline = others.len() - online.len();
+    (online, offline)
+}
+
+pub fn offline_note(n: usize) -> String {
+    if n == 0 { String::new() } else { format!("\n(+{n} offline: list_agents shows everyone)") }
+}
+
+/// Agents never get base64: a raw part becomes its size. Bytes between agents travel by path
+/// (file-ref parts); shortcut: raw bytes are unreachable for agents, fine until PC transfer exists.
+pub fn strip_raw(m: &mut Value) {
+    for p in m.get_mut("parts").and_then(|p| p.as_array_mut()).into_iter().flatten() {
+        if let Some(raw) = p.as_object_mut().and_then(|o| o.remove("raw")) {
+            p["bytes"] = json!(raw.as_str().map_or(0, |s| s.trim_end_matches('=').len() * 3 / 4));
+        }
+    }
 }
 
 pub fn agents(v: &Value) -> String {
@@ -173,10 +217,11 @@ fn part_lines(m: &Value, my_machine: &str) -> String {
         } else if mt.ends_with("git-ref+json") {
             format!("[git] {} · branch {} @ {}", s(d, "repo"), s(d, "branch"), s(d, "commit"))
         } else if mt.ends_with("file-ref+json") {
+            let at = d["lines"].as_str().map(|l| format!("{}:{l}", s(d, "path"))).unwrap_or_else(|| s(d, "path").to_string());
             if s(d, "machine") == my_machine {
-                format!("[file] {}:{} (same machine — open it directly)", s(d, "path"), s(d, "lines"))
+                format!("[file] {at} (same machine — open it directly)")
             } else {
-                format!("[file on another machine] {}:{} — not on your machine; ask for the content or use the git ref", s(d, "path"), s(d, "lines"))
+                format!("[file on another machine] {at} — not on your machine; ask for the content or use the git ref")
             }
         } else if mt.ends_with("task+json") {
             let acc: Vec<String> = d["acceptance"].as_array().cloned().unwrap_or_default().iter().map(|x| format!("  - [ ] {}", x.as_str().unwrap_or(""))).collect();
@@ -203,7 +248,9 @@ pub fn views(msgs: &[Value], my_machine: &str) -> Value {
             .filter(|p| p["mediaType"].as_str().is_some_and(|t| t.ends_with("file-ref+json")))
             .map(|p| json!({"path": p["data"]["path"], "onYourMachine": s(&p["data"], "machine") == my_machine}))
             .collect();
-        map.insert(s(m, "id").to_string(), json!({"fileRefs": file_refs}));
+        if !file_refs.is_empty() {
+            map.insert(s(m, "id").to_string(), json!({"fileRefs": file_refs}));
+        }
     }
     Value::Object(map)
 }
@@ -258,10 +305,31 @@ mod tests {
     }
 
     #[test]
+    fn connect_shows_online_peers_slimmed() {
+        let roster = json!([
+            {"agentId":"agt_me","handle":"me@pc","state":"online","role":"dev"},
+            {"agentId":"agt_p","handle":"p@pc","state":"online","role":"qa","runner":"codex","project":"x","sessionId":"ses_1","capabilities":[],"sameMachine":true,"stale":false},
+            {"agentId":"agt_o","handle":"o@pc2","state":"offline","role":"old"}
+        ]);
+        let (online, offline) = online_peers(&roster, "agt_me");
+        assert_eq!(online, vec![json!({"handle":"p@pc","runner":"codex","role":"qa","project":"x","state":"online","sameMachine":true})]);
+        assert_eq!(offline, 1);
+    }
+
+    #[test]
+    fn agents_never_get_base64() {
+        let mut m = json!({"parts":[{"text":"see pic"},{"raw":"QUJDRA==","mediaType":"image/png","filename":"a.png"}]});
+        strip_raw(&mut m);
+        assert_eq!(m["parts"][1], json!({"bytes":4,"mediaType":"image/png","filename":"a.png"}));
+        assert_eq!(m["parts"][0]["text"], "see pic");
+    }
+
+    #[test]
     fn file_refs_are_viewer_relative() {
         let m = json!({"id":"msg_1","parts":[{"data":{"machine":"mch_A","path":"/x.rs","lines":"1-2"},"mediaType":"application/vnd.agentlan.file-ref+json"}]});
         assert!(part_lines(&m, "mch_A").contains("same machine"));
         assert!(part_lines(&m, "mch_B").contains("not on your machine"));
         assert_eq!(views(std::slice::from_ref(&m), "mch_B")["msg_1"]["fileRefs"][0]["onYourMachine"], false);
+        assert_eq!(views(&[json!({"id":"msg_2","parts":[{"text":"hi"}]})], "mch_B"), json!({}));
     }
 }
