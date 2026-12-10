@@ -12,7 +12,7 @@ use std::time::Duration;
 use agentlan_net::keys::{self, StaticKey};
 use agentlan_proto::join::JoinCode;
 use agentlan_proto::wire::{HubToNode, NodeToHub};
-use agentlan_proto::{PROTO_VERSION, now};
+use agentlan_proto::{FEATURE_FILES, PROTO_VERSION, now};
 use agentlan_store::rusqlite::{OptionalExtension, params};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -152,7 +152,7 @@ pub async fn run_with_ready(home: &Path, listen_override: Option<String>, ready:
         let _ = r.send(listener.local_addr()?);
     }
     let db = agentlan_store::open(&dir.join("hub.db"))?;
-    let hub = Hub::new(db, Duration::from_millis(lease))?;
+    let hub = Hub::new(db, Duration::from_millis(lease), dir.join("files"))?;
     let (tx, rx) = mpsc::unbounded_channel::<Cmd>();
     std::thread::Builder::new().name("agentlan-hub-state".into()).spawn(move || hub.run(rx))?;
     let ticker = tx.clone();
@@ -291,14 +291,14 @@ async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending, enrolled
     rd.set_max_frame(PRE_AUTH_FRAME);
     let first = Duration::from_secs(10);
     let hello: NodeToHub = tokio::time::timeout(first, rd.recv()).await??.context("closed before hello")?;
-    match hello {
-        NodeToHub::Hello { protos, .. } if protos.contains(&PROTO_VERSION) => {}
+    let files = match hello {
+        NodeToHub::Hello { protos, features, .. } if protos.contains(&PROTO_VERSION) => features.iter().any(|f| f == FEATURE_FILES),
         NodeToHub::Hello { protos, .. } => {
             wr.send(&HubToNode::Error { code: "INCOMPATIBLE_VERSION".into(), msg: format!("hub speaks {PROTO_VERSION}, node speaks {protos:?}") }).await?;
             return Ok(());
         }
         _ => bail!("expected hello"),
-    }
+    };
     let pubkey = keys::b32(&remote);
     let known = ask(&ctx.cmd, |reply| Cmd::Lookup { pubkey: pubkey.clone(), reply }).await?;
     let (mid, alias) = match known {
@@ -344,13 +344,13 @@ async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending, enrolled
         heartbeat_ms: ctx.heartbeat,
         lease_ms: ctx.lease,
         epoch: ctx.epoch,
-        features: vec![],
+        features: vec![FEATURE_FILES.into()],
     })
     .await?;
 
     let (otx, mut orx) = mpsc::channel::<HubToNode>(1024);
     let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
-    ctx.cmd.send(Cmd::Connected { machine_id: mid.clone(), cgen, tx: otx, kill: kill_tx }).ok();
+    ctx.cmd.send(Cmd::Connected { machine_id: mid.clone(), cgen, tx: otx, kill: kill_tx, files }).ok();
     let writer = tokio::spawn(async move {
         while let Some(f) = orx.recv().await {
             if wr.send(&f).await.is_err() {
