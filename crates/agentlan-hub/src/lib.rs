@@ -344,6 +344,7 @@ async fn handle_conn(stream: TcpStream, ctx: ConnCtx, pending: Pending, enrolled
         heartbeat_ms: ctx.heartbeat,
         lease_ms: ctx.lease,
         epoch: ctx.epoch,
+        features: vec![],
     })
     .await?;
 

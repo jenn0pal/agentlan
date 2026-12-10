@@ -557,6 +557,8 @@ impl Hub {
     fn on_frame(&mut self, mid: &str, frame: NodeToHub) -> Result<()> {
         match frame {
             NodeToHub::Hello { .. } | NodeToHub::Enroll { .. } | NodeToHub::Pong { .. } => {}
+            // File transfer (§18): not handled yet, and no hub announces `files` yet.
+            NodeToHub::FileOffer { .. } | NodeToHub::FileChunk { .. } | NodeToHub::FileWant { .. } | NodeToHub::FileError { .. } => {}
             NodeToHub::Ping { n } => self.send(mid, HubToNode::Pong { n }),
             NodeToHub::MachineInfo { reported } => {
                 self.db.execute("UPDATE machines SET reported=?1 WHERE machine_id=?2", params![serde_json::to_string(&reported)?, mid])?;

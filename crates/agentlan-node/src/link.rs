@@ -26,7 +26,7 @@ pub struct Welcome {
 async fn connect(addr: &str, key: &StaticKey, hub_key: &[u8]) -> Result<(agentlan_net::FrameReader, agentlan_net::FrameWriter, Welcome)> {
     let s = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await.context("connect timed out")??;
     let (mut rd, mut wr, _) = agentlan_net::connect_initiator(s, &key.private, Some(hub_key)).await?;
-    wr.send(&NodeToHub::Hello { protos: vec![PROTO_VERSION], app_ver: env!("CARGO_PKG_VERSION").into() }).await?;
+    wr.send(&NodeToHub::Hello { protos: vec![PROTO_VERSION], app_ver: env!("CARGO_PKG_VERSION").into(), features: vec![] }).await?;
     match tokio::time::timeout(Duration::from_secs(10), rd.recv::<HubToNode>()).await?? {
         Some(HubToNode::Welcome { heartbeat_ms, lease_ms, .. }) => Ok((rd, wr, Welcome { heartbeat_ms, lease_ms })),
         Some(HubToNode::Error { code, msg }) => bail!("{code}: {msg}"),

@@ -691,7 +691,7 @@ pub async fn join(home: &Path, code: &JoinCode, alias: &str) -> Result<(String, 
 async fn try_join(addr: &str, key: &StaticKey, hub_key: &[u8], token: &str, alias: &str) -> Result<(String, String)> {
     let s = tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr)).await.context("connect timed out")??;
     let (mut rd, mut wr, _) = agentlan_net::connect_initiator(s, &key.private, Some(hub_key)).await?;
-    wr.send(&NodeToHub::Hello { protos: vec![PROTO_VERSION], app_ver: env!("CARGO_PKG_VERSION").into() }).await?;
+    wr.send(&NodeToHub::Hello { protos: vec![PROTO_VERSION], app_ver: env!("CARGO_PKG_VERSION").into(), features: vec![] }).await?;
     wr.send(&NodeToHub::Enroll { token: token.to_string(), alias: alias.to_string() }).await?;
     loop {
         match tokio::time::timeout(Duration::from_secs(10), rd.recv::<HubToNode>()).await?? {

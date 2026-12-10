@@ -859,6 +859,8 @@ impl NodeState {
                 self.push_all("hub", json!({"status": "error", "code": code, "msg": msg}));
             }
             HubToNode::Welcome { .. } | HubToNode::Enrolled { .. } | HubToNode::Ping { .. } | HubToNode::Pong { .. } => {}
+            // File transfer (§18): not handled yet, and no node announces `files` yet.
+            HubToNode::FileWant { .. } | HubToNode::FileStored { .. } | HubToNode::FileChunk { .. } | HubToNode::FileError { .. } => {}
         }
         Ok(())
     }

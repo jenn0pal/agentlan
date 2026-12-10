@@ -10,6 +10,26 @@ pub const INTENTS: &[&str] = &["chat", "ask", "request", "result", "status", "ha
 pub const MT_MARKDOWN: &str = "text/markdown";
 pub const MT_GIT_REF: &str = "application/vnd.agentlan.git-ref+json";
 pub const MT_FILE_REF: &str = "application/vnd.agentlan.file-ref+json";
+/// A file digest as used in names on disk: exactly 64 lowercase hex characters.
+pub fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Digests of the transferable files in a message: `file-ref` parts whose `data.sha256` is set
+/// (stamped by the sender's node, PROPOSAL §18.1). Invalid digests are returned too, so the hub
+/// can refuse them; callers that name files on disk must check [`valid_sha256`].
+pub fn file_hashes(env: &Amf) -> Vec<String> {
+    let mut out: Vec<String> = env
+        .parts
+        .iter()
+        .filter(|p| p.media_type.as_deref() == Some(MT_FILE_REF))
+        .filter_map(|p| p.data.as_ref()?.get("sha256")?.as_str().map(String::from))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub const MT_TASK: &str = "application/vnd.agentlan.task+json";
 pub const MT_STATUS: &str = "application/vnd.agentlan.status+json";
 
@@ -205,6 +225,15 @@ pub fn is_answer(m: &Value, matched: bool) -> bool {
 mod answer_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_lowercase_hex_digests_name_files() {
+        let good = "a".repeat(64);
+        assert!(valid_sha256(&good));
+        for bad in ["A".repeat(64), "a".repeat(63), format!("{}/", "a".repeat(63)), "../".repeat(21) + "a"] {
+            assert!(!valid_sha256(&bad), "{bad}");
+        }
+    }
 
     #[test]
     fn answers_are_replies_that_ask_nothing_back() {
