@@ -1720,8 +1720,10 @@ impl NodeState {
                         self.agent_for(conn, Some(&a))?
                     }
                 };
+                // Newest first: a new arrival is always among them, so hooks notice it even
+                // behind a backlog of older unread mail.
                 let mut st = self.db.prepare(
-                    "SELECT m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.state='stored' ORDER BY i.rowid LIMIT 5",
+                    "SELECT m.envelope FROM inbox i JOIN messages m USING(msg_id) WHERE i.agent_id=?1 AND i.state='stored' ORDER BY i.rowid DESC LIMIT 5",
                 )?;
                 let latest: Vec<Value> = st
                     .query_map(params![p.agent_id], |r| r.get::<_, String>(0))?

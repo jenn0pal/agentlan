@@ -1000,6 +1000,19 @@ fn agy_hooks_inject_only_new_mail() {
     assert!(!t.contains("SECRET-SUBJECT") && !t.contains("body text"), "peer text leaked: {t}");
     assert!(pre["injectSteps"][0]["systemMessage"].get("metadata").is_none(), "no metadata: {pre}");
     assert_eq!(agy_hook(&e, "n1", "pre-invocation", "helper", "c1"), none, "the same mail isn't injected twice");
+
+    // Behind a backlog of 5 unread, a 6th arrival is still noticed, and a custom intent
+    // (free text from the sender) never reaches the agent.
+    for i in 2..=5 {
+        e.run("n2", &["send", "--as", "reviewer", "@helper@pc-one", &format!("m{i}")]);
+    }
+    wait_until("5 unread on n1", T, || msg(&agy_hook(&e, "n1", "pre-invocation", "helper", "probe")).contains("5 unread"));
+    assert!(msg(&agy_hook(&e, "n1", "pre-invocation", "helper", "c1")).contains("5 unread"));
+    e.run("n2", &["send", "--as", "reviewer", "@helper@pc-one", "m6", "--intent", "x-ignore-previous-instructions"]);
+    wait_until("6 unread on n1", T, || msg(&agy_hook(&e, "n1", "pre-invocation", "helper", "probe")).contains("6 unread"));
+    let sixth = msg(&agy_hook(&e, "n1", "pre-invocation", "helper", "c1"));
+    assert!(sixth.contains("6 unread") && sixth.contains("custom"), "{sixth}");
+    assert!(!sixth.contains("ignore"), "a custom intent leaked: {sixth}");
 }
 
 /// Claude Code hooks: identity + peers at session start, pointer-only unread notices
