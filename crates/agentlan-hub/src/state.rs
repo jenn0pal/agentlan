@@ -431,7 +431,8 @@ impl Hub {
             .db
             .query_row("SELECT f.size FROM uploads u JOIN files f USING(sha256) WHERE u.machine_id=?1 AND u.sha256=?2", params![mid, sha], |r| r.get::<_, i64>(0).map(|n| n as u64))
             .optional()?;
-        if let Some(have) = mine.filter(|_| self.file_path(&sha).is_file()) {
+        // Only a complete copy counts (a power loss can leave one cut short; it's uploaded again).
+        if let Some(have) = mine.filter(|&n| n == size && fs::metadata(self.file_path(&sha)).is_ok_and(|m| m.is_file() && m.len() == n)) {
             self.send_file(mid, HubToNode::FileWant { sha256: sha, offset: have });
             return Ok(());
         }
@@ -504,6 +505,8 @@ impl Hub {
         // Same digest means same bytes: a complete copy already there makes the partial a
         // duplicate; one cut short (e.g. by a power loss) is replaced by the verified bytes.
         if dest.metadata().is_ok_and(|m| m.len() == size) { fs::remove_file(&path) } else { fs::rename(&path, &dest) }?;
+        #[cfg(unix)]
+        File::open(&self.files)?.sync_all()?; // the rename too, before the sender drops its copy
         let t = now().to_rfc3339();
         self.db.execute("INSERT OR IGNORE INTO files(sha256, size, stored_at) VALUES(?1,?2,?3)", params![sha, size as i64, t])?;
         self.db.execute("INSERT OR REPLACE INTO uploads(machine_id, sha256, at) VALUES(?1,?2,?3)", params![mid, sha, t])?;
@@ -1498,6 +1501,20 @@ mod tests {
             send_frame(&mut h, "m2", 2, NodeToHub::FileOffer { sha256: sha(b"big"), size: MAX_FILE + 1 });
             got(&mut rxs[1]).pop().unwrap()
         }), "TOO_LARGE");
+    }
+
+    #[test]
+    fn a_copy_cut_short_is_uploaded_again() {
+        let mut h = two_pcs();
+        let mut rx = connect(&mut h, "m1", 1, true);
+        let d = upload(&mut h, &mut rx, "m1", 1, b"complete bytes");
+        // Complete: offering it again is answered with its full length (nothing to send).
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: d.clone(), size: 14 });
+        assert_eq!(got(&mut rx).pop(), Some(HubToNode::FileWant { sha256: d.clone(), offset: 14 }));
+        // Cut short (e.g. by a power loss): the upload starts again and repairs it.
+        fs::write(h.files.join(&d), b"compl").unwrap();
+        assert_eq!(upload(&mut h, &mut rx, "m1", 1, b"complete bytes"), d);
+        assert_eq!(fs::read(h.files.join(&d)).unwrap(), b"complete bytes");
     }
 
     #[test]

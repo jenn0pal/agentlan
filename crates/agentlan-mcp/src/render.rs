@@ -230,7 +230,7 @@ fn part_lines(m: &Value, my_machine: &str) -> String {
             }
         } else if mt.ends_with("git-ref+json") {
             format!("[git] {} · branch {} @ {}", s(d, "repo"), s(d, "branch"), s(d, "commit"))
-        } else if mt.ends_with("file-ref+json") && d["local"].is_object() {
+        } else if mt == agentlan_proto::amf::MT_FILE_REF && d["local"].is_object() {
             let name = p["filename"].as_str().unwrap_or_else(|| s(d, "path"));
             let from = m["from"]["handle"].as_str().unwrap_or("another PC");
             let l = &d["local"];
@@ -239,7 +239,7 @@ fn part_lines(m: &Value, my_machine: &str) -> String {
                 Some("failed") => format!("[file from {from}] {name} — not available: {}", s(l, "reason")),
                 _ => format!("[file from {from}] {name} — still downloading; call inbox with this messageId again shortly"),
             }
-        } else if mt.ends_with("file-ref+json") {
+        } else if mt == agentlan_proto::amf::MT_FILE_REF {
             let at = d["lines"].as_str().map(|l| format!("{}:{l}", s(d, "path"))).unwrap_or_else(|| s(d, "path").to_string());
             if !my_machine.is_empty() && s(d, "machine") == my_machine {
                 format!("[file] {at} (same machine — open it directly)")
@@ -268,7 +268,7 @@ pub fn views(msgs: &[Value], my_machine: &str) -> Value {
             .cloned()
             .unwrap_or_default()
             .iter()
-            .filter(|p| p["mediaType"].as_str().is_some_and(|t| t.ends_with("file-ref+json")))
+            .filter(|p| p["mediaType"].as_str().is_some_and(|t| t == agentlan_proto::amf::MT_FILE_REF))
             .map(|p| {
                 let (d, l) = (&p["data"], &p["data"]["local"]);
                 if l.is_object() {

@@ -874,7 +874,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
                 let r = match remote["status"].as_str() {
                     Some("accepted") => format!("remote: {} accepted", remote["count"]),
                     Some("queued") => "remote: queued (server unreachable, or files still uploading)".into(),
-                    Some("rejected") => format!("remote: rejected — {} {}", remote["code"].as_str().unwrap_or(""), remote["msg"].as_str().unwrap_or("")),
+                    Some("rejected") => format!("remote: rejected — {} {}", logcli::clean(remote["code"].as_str().unwrap_or(""), false), logcli::clean(remote["msg"].as_str().unwrap_or(""), false)),
                     _ => "remote: none".into(),
                 };
                 let files: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| logcli::clean(f, false)).collect();
@@ -1021,7 +1021,9 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
 /// Mark a returned answer handled (see `amf::is_answer`), as the MCP `request` and
 /// `wait_for_message` tools do. Called after it has been printed.
 async fn ack_answer(home: &Path, as_agent: &str, m: &Value, matched: bool) {
-    if let Some(mid) = m["id"].as_str().filter(|_| agentlan_proto::amf::is_answer(m, matched)) {
+    // A reply whose file is still downloading stays in the inbox, so its path can be read later.
+    let downloading = m["parts"].as_array().into_iter().flatten().any(|p| p["data"]["local"]["state"] == "downloading");
+    if let Some(mid) = m["id"].as_str().filter(|_| !downloading && agentlan_proto::amf::is_answer(m, matched)) {
         let _ = call(home, IpcOp::Ack { agent: Some(as_agent.to_string()), message_id: mid.to_string() }).await;
     }
 }

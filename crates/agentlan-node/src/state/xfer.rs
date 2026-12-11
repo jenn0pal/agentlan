@@ -71,14 +71,18 @@ pub(super) fn from_another_pc(env: &mut Amf, me: &str) {
     for p in &mut env.parts {
         // File names and paths from a peer are labels: one line, no direction tricks.
         p.filename = p.filename.as_deref().map(files::display_name);
-        let file_ref = is_file_ref(p);
+        if !is_file_ref(p) {
+            continue;
+        }
         let Some(d) = p.data.as_mut().and_then(Value::as_object_mut) else { continue };
         if d.get("machine").and_then(Value::as_str) == Some(me) {
             d.remove("machine");
         }
-        if let Some(path) = d.get("path").and_then(Value::as_str).filter(|_| file_ref) {
-            let clean = json!(files::display_name(path));
-            d.insert("path".into(), clean);
+        for k in ["path", "lines"] {
+            if let Some(v) = d.get(k).and_then(Value::as_str) {
+                let clean = json!(files::display_name(v));
+                d.insert(k.into(), clean);
+            }
         }
     }
 }
@@ -478,11 +482,13 @@ impl NodeState {
                 let _ = std::fs::remove_file(p);
             }
         }
-        // A file no ready row points at (e.g. a crash between placing it and recording it) goes.
+        // A file no ready row has (e.g. a crash between placing it and recording it) goes. Files
+        // are named `<sha256>.<ext>`.
         if let Ok(rd) = std::fs::read_dir(self.files_dir()) {
             for e in rd.flatten().filter(|e| e.file_name() != ".partial") {
-                let p = e.path().to_string_lossy().into_owned();
-                let kept: Option<i64> = self.db.query_row("SELECT 1 FROM files WHERE state='ready' AND path=?1", params![p], |r| r.get(0)).optional()?;
+                let name = e.file_name().to_string_lossy().into_owned();
+                let sha = name.split('.').next().unwrap_or_default();
+                let kept: Option<i64> = self.db.query_row("SELECT 1 FROM files WHERE state='ready' AND sha256=?1", params![sha], |r| r.get(0)).optional()?;
                 if kept.is_none() {
                     let _ = std::fs::remove_file(e.path());
                 }
