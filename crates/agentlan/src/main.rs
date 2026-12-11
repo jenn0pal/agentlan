@@ -902,7 +902,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             // One node operation: send + wait for the actual recipient's reply.
             let mut out = call(home, IpcOp::Request { as_agent: Some(as_agent.clone()), draft, timeout_ms: wait.saturating_mul(1000) }).await?;
             let id = out["sent"]["id"].as_str().unwrap_or_default().to_string();
-            let auto_ack = agentlan_proto::amf::is_answer(&out["reply"], true);
+            let auto_ack = handled_on_read(&out["reply"], true);
             out["autoAck"] = json!(auto_ack);
             print_value(&out, json, |o| {
                 // Index the Value (missing keys are Null), not the Map (missing keys panic).
@@ -991,7 +991,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
         }
         Cmd::Wait { as_agent, timeout, json } => {
             let mut v = call(home, IpcOp::Wait { agent: Some(as_agent.clone()), timeout_ms: timeout.saturating_mul(1000), in_reply_to: None }).await?;
-            let auto_ack = agentlan_proto::amf::is_answer(&v["message"], false);
+            let auto_ack = handled_on_read(&v["message"], false);
             v["autoAck"] = json!(auto_ack);
             print_value(&v, json, |v| {
                 let m = &v["message"]; // Value indexing: a missing subject is Null, not a panic
@@ -1020,10 +1020,15 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
 
 /// Mark a returned answer handled (see `amf::is_answer`), as the MCP `request` and
 /// `wait_for_message` tools do. Called after it has been printed.
-async fn ack_answer(home: &Path, as_agent: &str, m: &Value, matched: bool) {
-    // A reply whose file is still downloading stays in the inbox, so its path can be read later.
+/// An answer is marked handled once printed, unless a file in it is still downloading: then it
+/// stays in the inbox, so its path can be read later.
+fn handled_on_read(m: &Value, matched: bool) -> bool {
     let downloading = m["parts"].as_array().into_iter().flatten().any(|p| p["data"]["local"]["state"] == "downloading");
-    if let Some(mid) = m["id"].as_str().filter(|_| !downloading && agentlan_proto::amf::is_answer(m, matched)) {
+    !downloading && agentlan_proto::amf::is_answer(m, matched)
+}
+
+async fn ack_answer(home: &Path, as_agent: &str, m: &Value, matched: bool) {
+    if let Some(mid) = m["id"].as_str().filter(|_| handled_on_read(m, matched)) {
         let _ = call(home, IpcOp::Ack { agent: Some(as_agent.to_string()), message_id: mid.to_string() }).await;
     }
 }
