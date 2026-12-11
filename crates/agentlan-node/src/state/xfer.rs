@@ -40,6 +40,8 @@ struct Down {
     file: File,
     hash: Sha256,
     last: Instant,
+    /// The request for the next chunk reached the writer (else the tick sends it again).
+    want: bool,
 }
 
 /// What a queued submit needs before it can leave.
@@ -59,6 +61,17 @@ fn is_file_ref(p: &agentlan_proto::amf::Part) -> bool {
 pub(super) fn strip_local(env: &mut Amf) {
     for d in env.parts.iter_mut().filter_map(|p| p.data.as_mut().and_then(Value::as_object_mut)) {
         d.remove("local");
+    }
+}
+
+/// Mail from another PC: no forged `local`, and no claim that a file is on this PC (another PC
+/// can't have one here), so such a part shows as a plain reference.
+pub(super) fn from_another_pc(env: &mut Amf, me: &str) {
+    strip_local(env);
+    for d in env.parts.iter_mut().filter_map(|p| p.data.as_mut().and_then(Value::as_object_mut)) {
+        if d.get("machine").and_then(Value::as_str) == Some(me) {
+            d.remove("machine");
+        }
     }
 }
 
@@ -270,7 +283,7 @@ impl NodeState {
             let name = files::display_name(p.filename.as_deref().unwrap_or_default());
             self.db.execute(
                 "INSERT INTO files(sha256, size, state, at, name) VALUES(?1, ?2, 'pending', ?3, ?4)
-                 ON CONFLICT(sha256) DO UPDATE SET state='pending', reason=NULL, at=?3 WHERE state='failed'",
+                 ON CONFLICT(sha256) DO UPDATE SET state='pending', size=?2, reason=NULL, at=?3 WHERE state='failed'",
                 params![sha, d["bytes"].as_u64().unwrap_or(0) as i64, now().to_rfc3339(), name],
             )?;
         }
@@ -323,7 +336,7 @@ impl NodeState {
                 break; // writer busy: the next pump tries again
             }
             self.set_file(&sha, "downloading", None, None)?;
-            self.xfer.down = Some(Down { sha, size, offset: 0, path, file, hash: Sha256::new(), last: Instant::now() });
+            self.xfer.down = Some(Down { sha, size, offset: 0, path, file, hash: Sha256::new(), last: Instant::now(), want: true });
         }
         Ok(())
     }
@@ -344,7 +357,10 @@ impl NodeState {
         d.last = Instant::now();
         if d.offset < d.size {
             let next = NodeToHub::FileWant { sha256: sha, offset: d.offset };
-            self.send_file(next);
+            let sent = self.send_file(next);
+            if let Some(d) = self.xfer.down.as_mut() {
+                d.want = sent;
+            }
             return Ok(());
         }
         let d = self.xfer.down.take().expect("checked above");
@@ -408,6 +424,12 @@ impl NodeState {
         if self.xfer.offers.len() != before {
             self.pump()?; // offer them again
         }
+        if let Some((sha, offset)) = self.xfer.down.as_ref().filter(|d| !d.want).map(|d| (d.sha.clone(), d.offset))
+            && self.send_file(NodeToHub::FileWant { sha256: sha, offset })
+            && let Some(d) = self.xfer.down.as_mut()
+        {
+            d.want = true;
+        }
         if self.xfer.down.as_ref().is_some_and(|d| d.last.elapsed() > Duration::from_secs(FILE_IDLE_SECS as u64)) {
             self.download_failed("timed out")?;
         }
@@ -443,6 +465,16 @@ impl NodeState {
             self.db.execute("DELETE FROM files WHERE sha256=?1", params![sha])?;
             if let Some(p) = path {
                 let _ = std::fs::remove_file(p);
+            }
+        }
+        // A file no ready row points at (e.g. a crash between placing it and recording it) goes.
+        if let Ok(rd) = std::fs::read_dir(self.files_dir()) {
+            for e in rd.flatten().filter(|e| e.file_name() != ".partial") {
+                let p = e.path().to_string_lossy().into_owned();
+                let kept: Option<i64> = self.db.query_row("SELECT 1 FROM files WHERE state='ready' AND path=?1", params![p], |r| r.get(0)).optional()?;
+                if kept.is_none() {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
         }
         Ok(())
@@ -579,9 +611,11 @@ mod tests {
         let mut shown = serde_json::to_value(&env).unwrap();
         st.local_files(&mut shown);
         assert!(!shown.to_string().contains("id_rsa"), "{shown}");
-        // And it's dropped on arrival, so no reader of stored mail sees it.
-        strip_local(&mut env);
+        // And it's dropped on arrival, so no reader of stored mail sees it; nor can mail from
+        // another PC claim its file is on this one.
+        from_another_pc(&mut env, "mch_t");
         assert!(!serde_json::to_string(&env).unwrap().contains("id_rsa"));
+        assert!(env.parts[1].data.as_ref().unwrap().get("machine").is_none());
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -625,6 +659,43 @@ mod tests {
         st.db.execute("DELETE FROM outbox WHERE msg_id='msg_b'", []).unwrap();
         st.drop_snapshots("msg_b", std::slice::from_ref(&sha));
         assert!(!st.outgoing().join(&sha).exists());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn downloads_survive_a_busy_link_and_bad_metadata() {
+        let (mut st, home) = test_state("xfer-busy");
+        let (tx, mut rx) = mpsc::channel(1);
+        st.hub_tx = Some(tx);
+        st.hub = HubStatus::Ready;
+        st.xfer.hub_files = true;
+        // A first message gave a size this PC refuses; a later one with the right size retries it.
+        let data = vec![7u8; FILE_CHUNK + 1];
+        let sha = files::hex(&Sha256::digest(&data));
+        let mut env = mail("msg_d");
+        env.parts.push(Part { data: Some(json!({"path": "d.bin", "sha256": sha, "bytes": 0})), media_type: Some(MT_FILE_REF.into()), ..Default::default() });
+        st.queue_downloads(&env).unwrap();
+        st.next_download().unwrap();
+        env.parts[0].data.as_mut().unwrap()["bytes"] = json!(data.len());
+        st.queue_downloads(&env).unwrap();
+        st.next_download().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(NodeToHub::FileWant { offset: 0, .. })));
+        // The request for the second chunk finds the writer full; the tick sends it again.
+        st.hub_tx.as_ref().unwrap().try_send(NodeToHub::FileOffer { sha256: String::new(), size: 0 }).unwrap();
+        st.download_chunk(sha.clone(), 0, BASE64.encode(&data[..FILE_CHUNK]), data.len() as u64).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(NodeToHub::FileOffer { .. })));
+        st.xfer_tick().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(NodeToHub::FileWant { offset, .. }) if offset == FILE_CHUNK as u64));
+        st.download_chunk(sha.clone(), FILE_CHUNK as u64, BASE64.encode(&data[FILE_CHUNK..]), data.len() as u64).unwrap();
+        let state: String = st.db.query_row("SELECT state FROM files WHERE sha256=?1", params![sha], |r| r.get(0)).unwrap();
+        assert_eq!(state, "ready");
+        // A stray file in the store (no ready row points at it) is swept.
+        let stray = st.files_dir().join(format!("{}.bin", "9".repeat(64)));
+        std::fs::write(&stray, b"x").unwrap();
+        st.db.execute("INSERT INTO messages(msg_id, envelope, created_at) VALUES('msg_d', ?1, ?2)", params![serde_json::to_string(&env).unwrap(), now().to_rfc3339()]).unwrap();
+        st.sweep_files().unwrap();
+        assert!(!stray.exists());
+        assert_eq!(std::fs::read_dir(st.files_dir()).unwrap().count(), 2, "the real file and .partial stay");
         let _ = std::fs::remove_dir_all(home);
     }
 

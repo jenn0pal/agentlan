@@ -847,7 +847,7 @@ impl NodeState {
                 }
             }
             HubToNode::Deliver { recipient, pair_seq, mut envelope } => {
-                xfer::strip_local(&mut envelope);
+                xfer::from_another_pc(&mut envelope, &self.cfg.machine_id);
                 if !self.profiles.iter().any(|p| p.agent_id == recipient) {
                     self.reload_profiles();
                 }
@@ -868,8 +868,9 @@ impl NodeState {
                     }
                 }
                 debug!("node: deliver {} to {recipient} (pair_seq {pair_seq})", envelope.id);
-                let fresh = self.store_inbox(&recipient, &envelope, true)?;
+                // Files first: once the message is stored the hub won't deliver it again.
                 self.queue_downloads(&envelope)?;
+                let fresh = self.store_inbox(&recipient, &envelope, true)?;
                 if fresh {
                     self.notify(&recipient, &envelope)?;
                 }

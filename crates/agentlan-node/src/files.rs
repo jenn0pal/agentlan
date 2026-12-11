@@ -26,6 +26,10 @@ pub fn snapshot(path: &Path, home: &Path, outgoing: Option<&Path>) -> Result<Sna
     if !path.is_absolute() {
         return Err(bad(format!("attach needs absolute paths, got '{shown}'")));
     }
+    // Checked before opening too: opening a pipe with no writer would block the node.
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(bad(format!("can't attach {shown}: not a file (zip a folder first)")));
+    }
     let mut f = File::open(path).map_err(|e| bad(format!("can't attach {shown}: {e}")))?;
     let meta = f.metadata().map_err(|e| bad(format!("can't attach {shown}: {e}")))?;
     if !meta.is_file() {
@@ -249,6 +253,13 @@ mod tests {
         }
         assert!(snapshot(&d, &home, None).unwrap_err().1.contains("not a file"));
         assert!(snapshot(Path::new("rel.txt"), &home, None).unwrap_err().1.contains("absolute"));
+        // A pipe is refused without opening it (opening one with no writer would block the node).
+        #[cfg(unix)]
+        {
+            let fifo = d.join("pipe");
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            assert!(snapshot(&fifo, &home, Some(&out)).unwrap_err().1.contains("not a file"));
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 
