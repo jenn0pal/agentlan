@@ -227,6 +227,13 @@ mod answer_tests {
     use serde_json::json;
 
     #[test]
+    fn a_refused_attach_leaves_the_draft_as_it_was() {
+        let mut d = SendDraft { text: Some("hi".into()), ..Default::default() };
+        assert!(d.attach(&["/abs/a.txt", "rel.txt"]).is_err());
+        assert_eq!((d.text.as_deref(), d.parts.is_none()), (Some("hi"), true));
+    }
+
+    #[test]
     fn only_lowercase_hex_digests_name_files() {
         let good = "a".repeat(64);
         assert!(valid_sha256(&good));
@@ -333,15 +340,15 @@ impl SendDraft {
         if self.parts.is_some() && self.text.is_some() {
             return Err("give text or parts, not both".into());
         }
+        if let Some(path) = paths.iter().find(|p| !std::path::Path::new(p).is_absolute()) {
+            return Err(format!("attach needs absolute paths, got '{path}' (this tool may run in a different folder than you)"));
+        }
         let mut list = match self.parts.take() {
             Some(p) => p,
             None => self.text.take().map(Part::text).into_iter().collect(),
         };
         for path in paths {
             let p = std::path::Path::new(path);
-            if !p.is_absolute() {
-                return Err(format!("attach needs absolute paths, got '{path}' (this tool may run in a different folder than you)"));
-            }
             list.push(Part {
                 data: Some(serde_json::json!({"path": path, "attach": true})),
                 media_type: Some(MT_FILE_REF.into()),

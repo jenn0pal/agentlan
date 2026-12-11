@@ -43,7 +43,7 @@ pub fn snapshot(path: &Path, home: &Path, outgoing: Option<&Path>) -> Result<Sna
     let Some(dir) = outgoing else {
         return Ok(Snap { bytes: meta.len(), sha256: None });
     };
-    std::fs::create_dir_all(dir).map_err(|e| bad(format!("can't copy {shown}: {e}")))?;
+    std::fs::create_dir_all(dir).and_then(|_| private(dir)).map_err(|e| bad(format!("can't copy {shown}: {e}")))?;
     let tmp = dir.join(format!(".tmp-{}", agentlan_proto::ids::msg_id()));
     let copied = (|| -> Result<(u64, String), (&'static str, String)> {
         let io = |e: io::Error| ("INVALID", e.to_string());
@@ -135,14 +135,22 @@ fn handle_path(f: &File) -> io::Result<PathBuf> {
 pub fn stage(files_dir: &Path) -> io::Result<(PathBuf, File)> {
     let dir = files_dir.join(".partial");
     std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(files_dir, std::fs::Permissions::from_mode(0o700))?;
-    }
+    private(files_dir)?;
     let p = dir.join(agentlan_proto::ids::msg_id());
     let f = File::create_new(&p)?;
     Ok((p, f))
+}
+
+/// Owner-only access to a folder of file copies (the data folder itself may be readable by others).
+pub fn private(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// The stored extension comes from the bytes, never from the message, so the same bytes always

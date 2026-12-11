@@ -373,6 +373,11 @@ impl Hub {
         let partial = self.files.join(".partial");
         let _ = fs::remove_dir_all(&partial);
         fs::create_dir_all(&partial)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt; // owner-only: the data folder may be readable by others
+            fs::set_permissions(&self.files, fs::Permissions::from_mode(0o700))?;
+        }
         let rows: HashSet<String> = self.db.prepare("SELECT sha256 FROM files")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         for e in fs::read_dir(&self.files)?.flatten() {
             if e.file_type().is_ok_and(|t| t.is_file()) && !e.file_name().to_str().is_some_and(|n| rows.contains(n)) {
@@ -415,6 +420,12 @@ impl Hub {
         }
         // A repeated offer restarts the upload: the old partial and its reservation go first.
         self.drop_upload(&(mid.to_string(), sha.clone()));
+        // Open uploads per PC: as many as its quota holds at full size. Bounds open files, since
+        // many tiny offers would stay under the byte quota.
+        if self.uploads.keys().filter(|(m, _)| m == mid).count() as u64 >= HUB_FILES_PER_PC / MAX_FILE {
+            self.file_error(mid, &sha, FILE_QUOTA, "too many uploads at once from this PC");
+            return Ok(());
+        }
         // Only this PC's own earlier upload counts: an offer never reveals anyone else's.
         let mine: Option<u64> = self
             .db
@@ -476,6 +487,13 @@ impl Hub {
         let u = self.uploads.remove(&key).expect("checked above");
         let matches = data_encoding::HEXLOWER.encode(&u.hasher.finalize()) == sha;
         let (path, size) = (u.path, u.size);
+        // On disk before the sender is told it's stored (it then deletes its copy).
+        if let Err(e) = u.file.sync_all() {
+            warn!("hub: syncing an upload failed: {e}");
+            let _ = fs::remove_file(&path);
+            self.file_error(mid, &sha, FILE_NOT_ALLOWED, "the server can't store files right now");
+            return Ok(());
+        }
         drop(u.file);
         if !matches {
             let _ = fs::remove_file(&path);
@@ -483,8 +501,9 @@ impl Hub {
             return Ok(());
         }
         let dest = self.file_path(&sha);
-        // Same digest means same bytes: if it's already there, the partial is just a duplicate.
-        if dest.exists() { fs::remove_file(&path) } else { fs::rename(&path, &dest) }?;
+        // Same digest means same bytes: a complete copy already there makes the partial a
+        // duplicate; one cut short (e.g. by a power loss) is replaced by the verified bytes.
+        if dest.metadata().is_ok_and(|m| m.len() == size) { fs::remove_file(&path) } else { fs::rename(&path, &dest) }?;
         let t = now().to_rfc3339();
         self.db.execute("INSERT OR IGNORE INTO files(sha256, size, stored_at) VALUES(?1,?2,?3)", params![sha, size as i64, t])?;
         self.db.execute("INSERT OR REPLACE INTO uploads(machine_id, sha256, at) VALUES(?1,?2,?3)", params![mid, sha, t])?;
@@ -797,6 +816,9 @@ impl Hub {
     fn on_frame(&mut self, mid: &str, frame: NodeToHub) -> Result<()> {
         match frame {
             NodeToHub::Hello { .. } | NodeToHub::Enroll { .. } | NodeToHub::Pong { .. } => {}
+            // A connection that didn't announce `files` gets no side effects from file frames.
+            NodeToHub::FileOffer { .. } | NodeToHub::FileChunk { .. } | NodeToHub::FileWant { .. } | NodeToHub::FileError { .. }
+                if !self.conns.get(mid).is_some_and(|c| c.files) => {}
             NodeToHub::FileOffer { sha256, size } => self.file_offer(mid, sha256, size)?,
             NodeToHub::FileChunk { sha256, offset, data } => self.file_chunk(mid, sha256, offset, &data)?,
             NodeToHub::FileWant { sha256, offset } => self.file_download(mid, sha256, offset)?,
@@ -1476,6 +1498,28 @@ mod tests {
             send_frame(&mut h, "m2", 2, NodeToHub::FileOffer { sha256: sha(b"big"), size: MAX_FILE + 1 });
             got(&mut rxs[1]).pop().unwrap()
         }), "TOO_LARGE");
+    }
+
+    #[test]
+    fn file_frames_need_files_and_open_uploads_are_capped() {
+        let mut h = hub();
+        let t = now().to_rfc3339();
+        machine(&h, "m1", &t);
+        machine(&h, "m2", &t);
+        // A connection that didn't announce `files`: no reply, nothing reserved.
+        let mut old = connect(&mut h, "m1", 1, false);
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: sha(b"x"), size: 1 });
+        assert!(got(&mut old).is_empty());
+        assert_eq!(h.reserved(None), 0);
+        // Tiny offers stay far under the byte quota, but open uploads per PC are capped.
+        let mut rx = connect(&mut h, "m2", 2, true);
+        let cap = (HUB_FILES_PER_PC / MAX_FILE) as u32;
+        for n in 0..cap {
+            send_frame(&mut h, "m2", 2, NodeToHub::FileOffer { sha256: sha(&n.to_be_bytes()), size: 1 });
+            assert!(matches!(got(&mut rx).pop(), Some(HubToNode::FileWant { .. })));
+        }
+        send_frame(&mut h, "m2", 2, NodeToHub::FileOffer { sha256: sha(b"one more"), size: 1 });
+        assert_eq!(code(&got(&mut rx).pop().unwrap()), "QUOTA");
     }
 
     #[test]
