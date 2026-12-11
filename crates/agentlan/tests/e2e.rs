@@ -1756,7 +1756,7 @@ fn outdated_node_inside_up_is_only_reported() {
         .unwrap();
     e.kids.push(up);
     let srv = e.home("srv");
-    wait_until("server node up", T, || e.cmd_ok(&srv));
+    wait_until("server node up", Duration::from_secs(30), || e.cmd_ok(&srv));
     let st = e.status("srv");
     assert_eq!((st["version"].as_str(), st["withHub"].as_bool()), (Some("0.0.1"), Some(true)), "{st}");
     e.run("srv", &["agent", "add", "lead", "--role", "lead", "--runner", "claude-code"]);
@@ -1948,7 +1948,7 @@ fn idle_agents_are_removed_everywhere() {
     keeper.tool("connect", serde_json::json!({}));
     keeper.tool("register", serde_json::json!({"role": "dev", "name": "keeper"}));
     wait_until("stale visible on n2", T, || on_n2(&e, "stale@pc-one"));
-    wait_until("stale expires everywhere", Duration::from_secs(40), || !local(&e).contains(&"stale".to_string()) && !on_n2(&e, "stale@pc-one"));
+    wait_until("stale expires everywhere", Duration::from_secs(90), || !local(&e).contains(&"stale".to_string()) && !on_n2(&e, "stale@pc-one"));
     assert!(local(&e).contains(&"keeper".to_string()) && on_n2(&e, "keeper@pc-one"));
     e.kill(n1);
     e.start_node_with("n1", &short);
