@@ -504,14 +504,20 @@ impl Hub {
         let dest = self.file_path(&sha);
         // Same digest means same bytes: a complete copy already there makes the partial a
         // duplicate; one cut short (e.g. by a power loss) is replaced by the verified bytes.
-        if dest.metadata().is_ok_and(|m| m.len() == size) { fs::remove_file(&path) } else { fs::rename(&path, &dest) }?;
+        let renamed = !dest.metadata().is_ok_and(|m| m.len() == size);
+        if renamed { fs::rename(&path, &dest) } else { fs::remove_file(&path) }?;
         // The rename too, before the sender drops its copy. A filesystem that can't sync folders
-        // is fine; a real error fails the upload (the sender keeps its copy and offers it again).
+        // is fine; a real error fails the upload like any other disk error here (the send is
+        // refused with the reason), and a copy that only this upload placed goes.
         #[cfg(unix)]
         if let Err(e) = File::open(&self.files).and_then(|d| d.sync_all())
             && !matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput)
         {
             warn!("hub: syncing the files folder failed: {e}");
+            let tracked: Option<i64> = self.db.query_row("SELECT 1 FROM files WHERE sha256=?1", params![sha], |r| r.get(0)).optional()?;
+            if renamed && tracked.is_none() {
+                let _ = fs::remove_file(&dest);
+            }
             self.file_error(mid, &sha, FILE_NOT_ALLOWED, "the server can't store files right now");
             return Ok(());
         }
