@@ -505,10 +505,15 @@ impl Hub {
         // Same digest means same bytes: a complete copy already there makes the partial a
         // duplicate; one cut short (e.g. by a power loss) is replaced by the verified bytes.
         if dest.metadata().is_ok_and(|m| m.len() == size) { fs::remove_file(&path) } else { fs::rename(&path, &dest) }?;
-        // The rename too, before the sender drops its copy. Best effort: some filesystems refuse.
+        // The rename too, before the sender drops its copy. A filesystem that can't sync folders
+        // is fine; a real error fails the upload (the sender keeps its copy and offers it again).
         #[cfg(unix)]
-        if let Err(e) = File::open(&self.files).and_then(|d| d.sync_all()) {
+        if let Err(e) = File::open(&self.files).and_then(|d| d.sync_all())
+            && !matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput)
+        {
             warn!("hub: syncing the files folder failed: {e}");
+            self.file_error(mid, &sha, FILE_NOT_ALLOWED, "the server can't store files right now");
+            return Ok(());
         }
         let t = now().to_rfc3339();
         self.db.execute("INSERT OR IGNORE INTO files(sha256, size, stored_at) VALUES(?1,?2,?3)", params![sha, size as i64, t])?;
