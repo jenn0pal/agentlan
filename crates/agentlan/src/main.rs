@@ -195,6 +195,9 @@ enum Cmd {
         /// Continue an existing thread (thr_…).
         #[arg(long)]
         thread: Option<String>,
+        /// Attach a file (repeatable; at most 4, 25 MiB each). Agents on other PCs get a copy.
+        #[arg(long)]
+        attach: Vec<PathBuf>,
         #[arg(long)]
         stdin: bool,
         #[arg(long)]
@@ -472,7 +475,8 @@ fn default_home() -> PathBuf {
 async fn main() {
     let cli = Cli::parse();
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_env("AGENTLAN_LOG").unwrap_or_else(|_| "warn".into())).with_writer(std::io::stderr).init();
-    let home = cli.home.clone().unwrap_or_else(default_home);
+    // Absolute: the node hands out paths under it (received files) to clients in other folders.
+    let home = cli.home.clone().map(|h| std::path::absolute(&h).unwrap_or(h)).unwrap_or_else(default_home);
     let home_explicit = cli.home.is_some();
     if let Cmd::Hooks { cmd: HooksCmd::Print { runner, agent } } = &cli.cmd {
         if let Err(e) = hooks::print(&home, runner, agent, home_explicit) {
@@ -840,7 +844,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
         Cmd::Log { follow, network, agent, thread, since, limit, body, json } => {
             logcli::run(home, logcli::LogArgs { follow, network, agent, thread, since, limit, body, json }).await?
         }
-        Cmd::Send { as_agent, target, text, subject, intent, id, reply_to, thread, stdin, json } => {
+        Cmd::Send { as_agent, target, text, subject, intent, id, reply_to, thread, attach, stdin, json } => {
             let mut draft = if stdin || text.as_deref() == Some("-") {
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)?;
@@ -859,16 +863,23 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             draft.id = id.or(draft.id);
             draft.in_reply_to = reply_to.or(draft.in_reply_to);
             draft.thread_id = thread.or(draft.thread_id);
+            let attach: Vec<String> = attach
+                .iter()
+                .map(|p| std::path::absolute(p)?.into_os_string().into_string().map_err(|p| anyhow!("can't attach {}: the path isn't valid UTF-8", p.to_string_lossy())))
+                .collect::<Result<_>>()?;
+            draft.attach(&attach.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|e| anyhow!(e))?;
             let v = call(home, IpcOp::Send { as_agent: Some(as_agent), draft }).await?;
             print_value(&v, json, |v| {
                 let remote = &v["remote"];
                 let r = match remote["status"].as_str() {
                     Some("accepted") => format!("remote: {} accepted", remote["count"]),
-                    Some("queued") => "remote: queued (server unreachable)".into(),
-                    Some("rejected") => format!("remote: rejected — {} {}", remote["code"].as_str().unwrap_or(""), remote["msg"].as_str().unwrap_or("")),
+                    Some("queued") => "remote: queued (server unreachable, or files still uploading)".into(),
+                    Some("rejected") => format!("remote: rejected — {} {}", logcli::clean(remote["code"].as_str().unwrap_or(""), false), logcli::clean(remote["msg"].as_str().unwrap_or(""), false)),
                     _ => "remote: none".into(),
                 };
-                format!("✓ {}  local: {} delivered · {}{}", v["id"].as_str().unwrap_or("?"), v["local"], r, if v["duplicate"] == true { "  (duplicate)" } else { "" })
+                let files: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|f| logcli::clean(f, false)).collect();
+                let files = if files.is_empty() { String::new() } else { format!(" · files leaving this PC: {}", files.join(", ")) };
+                format!("✓ {}  local: {} delivered · {}{files}{}", v["id"].as_str().unwrap_or("?"), v["local"], r, if v["duplicate"] == true { "  (duplicate)" } else { "" })
             });
         }
         Cmd::Request { as_agent, target, text, subject, wait, json } => {
@@ -891,15 +902,17 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
             // One node operation: send + wait for the actual recipient's reply.
             let mut out = call(home, IpcOp::Request { as_agent: Some(as_agent.clone()), draft, timeout_ms: wait.saturating_mul(1000) }).await?;
             let id = out["sent"]["id"].as_str().unwrap_or_default().to_string();
-            let auto_ack = agentlan_proto::amf::is_answer(&out["reply"], true);
+            let auto_ack = handled_on_read(&out["reply"], true);
             out["autoAck"] = json!(auto_ack);
             print_value(&out, json, |o| {
                 // Index the Value (missing keys are Null), not the Map (missing keys panic).
                 let m = &o["reply"];
                 if m.is_object() {
+                    let only_text = m["parts"].as_array().is_some_and(|p| p.len() == 1);
                     let text = match m["parts"][0]["text"].as_str() {
-                        Some(t) => logcli::clean(t, true),
-                        None => logcli::clean(m["subject"].as_str().unwrap_or(""), false),
+                        Some(t) if only_text => logcli::clean(t, true),
+                        _ if m["parts"].as_array().is_some_and(|p| !p.is_empty()) => peer_text(m), // with its files
+                        _ => logcli::clean(m["subject"].as_str().unwrap_or(""), false),
                     };
                     format!("↩ reply from {}: {text}", logcli::clean(m["from"]["handle"].as_str().unwrap_or("?"), false))
                 } else {
@@ -978,7 +991,7 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
         }
         Cmd::Wait { as_agent, timeout, json } => {
             let mut v = call(home, IpcOp::Wait { agent: Some(as_agent.clone()), timeout_ms: timeout.saturating_mul(1000), in_reply_to: None }).await?;
-            let auto_ack = agentlan_proto::amf::is_answer(&v["message"], false);
+            let auto_ack = handled_on_read(&v["message"], false);
             v["autoAck"] = json!(auto_ack);
             print_value(&v, json, |v| {
                 let m = &v["message"]; // Value indexing: a missing subject is Null, not a panic
@@ -1007,8 +1020,15 @@ async fn run(cmd: Cmd, home: &Path) -> Result<()> {
 
 /// Mark a returned answer handled (see `amf::is_answer`), as the MCP `request` and
 /// `wait_for_message` tools do. Called after it has been printed.
+/// An answer is marked handled once printed, unless a file in it is still downloading: then it
+/// stays in the inbox, so its path can be read later.
+fn handled_on_read(m: &Value, matched: bool) -> bool {
+    let downloading = m["parts"].as_array().into_iter().flatten().any(|p| p["data"]["local"]["state"] == "downloading");
+    !downloading && agentlan_proto::amf::is_answer(m, matched)
+}
+
 async fn ack_answer(home: &Path, as_agent: &str, m: &Value, matched: bool) {
-    if let Some(mid) = m["id"].as_str().filter(|_| agentlan_proto::amf::is_answer(m, matched)) {
+    if let Some(mid) = m["id"].as_str().filter(|_| handled_on_read(m, matched)) {
         let _ = call(home, IpcOp::Ack { agent: Some(as_agent.to_string()), message_id: mid.to_string() }).await;
     }
 }

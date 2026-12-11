@@ -52,7 +52,13 @@ pub struct JournalEntry {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum NodeToHub {
-    Hello { protos: Vec<u32>, app_ver: String },
+    Hello {
+        protos: Vec<u32>,
+        app_ver: String,
+        /// Optional capabilities, e.g. [`crate::FEATURE_FILES`]. Older hubs ignore the field.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
+    },
     Enroll { token: String, alias: String },
     MachineInfo { reported: MachineReported },
     Resync { profiles: Vec<AgentProfile>, attached: Vec<AttachedSession>, lifecycle: Vec<SessionLifecycle>, last_seq: u64 },
@@ -74,6 +80,15 @@ pub enum NodeToHub {
     Journal { entry: JournalEntry },
     Ping { n: u64 },
     Pong { n: u64 },
+    // File transfer (PROPOSAL §18.3). Only ever sent to a hub that announced `files`.
+    /// Upload: "I want to upload this."
+    FileOffer { sha256: String, size: u64 },
+    /// Upload: one chunk (base64, at most [`crate::FILE_CHUNK`] bytes before encoding).
+    FileChunk { sha256: String, offset: u64, data: String },
+    /// Download: "send me from `offset`."
+    FileWant { sha256: String, offset: u64 },
+    /// Refusing a hub `FileWant` (e.g. `NOT_ALLOWED`).
+    FileError { sha256: String, code: String, msg: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -116,7 +131,19 @@ pub struct RegistryEvent {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum HubToNode {
-    Welcome { proto: u32, hub_id: String, machine_id: String, alias: String, conn_gen: u64, heartbeat_ms: u64, lease_ms: u64, epoch: u64 },
+    Welcome {
+        proto: u32,
+        hub_id: String,
+        machine_id: String,
+        alias: String,
+        conn_gen: u64,
+        heartbeat_ms: u64,
+        lease_ms: u64,
+        epoch: u64,
+        /// Optional capabilities, e.g. [`crate::FEATURE_FILES`]. Older nodes ignore the field.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
+    },
     Enrolled { machine_id: String, alias: String },
     ResyncAck { outcomes: Vec<SessionOutcome> },
     AgentUpAck { agent_id: String, session_id: String, fence: u64 },
@@ -138,6 +165,15 @@ pub enum HubToNode {
     Ping { n: u64 },
     Pong { n: u64 },
     Error { code: String, msg: String },
+    // File transfer (PROPOSAL §18.3). Only ever sent to a node that announced `files`.
+    /// Upload: "send from `offset`"; `offset == size` means this PC already uploaded it.
+    FileWant { sha256: String, offset: u64 },
+    /// Upload: the hub has the whole file and checked its hash.
+    FileStored { sha256: String },
+    /// Download: one chunk (base64) of a file of `size` bytes.
+    FileChunk { sha256: String, offset: u64, data: String, size: u64 },
+    /// `code` is one of the `FILE_*` codes in the crate root.
+    FileError { sha256: String, code: String, msg: String },
 }
 
 #[cfg(test)]
@@ -150,5 +186,16 @@ mod tests {
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"t":"ping","n":3}"#);
         let f = HubToNode::JournalAck { msg_id: "m".into() };
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"t":"journal_ack","msgId":"m"}"#);
+        let f = NodeToHub::FileOffer { sha256: "ab".into(), size: 3 };
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"t":"file_offer","sha256":"ab","size":3}"#);
+    }
+
+    #[test]
+    fn features_are_optional_both_ways() {
+        // An older peer's Hello has no `features`; ours omits an empty list.
+        let old: NodeToHub = serde_json::from_str(r#"{"t":"hello","protos":[1],"appVer":"0.3.0"}"#).unwrap();
+        assert_eq!(old, NodeToHub::Hello { protos: vec![1], app_ver: "0.3.0".into(), features: vec![] });
+        let new = NodeToHub::Hello { protos: vec![1], app_ver: "x".into(), features: vec![crate::FEATURE_FILES.into()] };
+        assert!(serde_json::to_string(&new).unwrap().contains(r#""features":["files"]"#));
     }
 }

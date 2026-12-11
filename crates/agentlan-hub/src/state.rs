@@ -5,12 +5,17 @@
 //! and only published after the commit, so peers never see uncommitted state.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use agentlan_proto::amf::{Amf, Origin, Pick, Target};
+use agentlan_proto::amf::{Amf, Origin, Pick, Target, file_hashes, valid_sha256};
 use agentlan_proto::records::{AgentMode, AgentProfile, AgentRecord, EndReason, MachineRecord, MachineReported, PresenceState, Readiness};
 use agentlan_proto::wire::{DeliveryState, EventKind, HubToNode, NodeToHub, RegistryEvent, SessionOutcome};
-use agentlan_proto::{HISTORY_DAYS, Ts, now};
+use agentlan_proto::{
+    FILE_CHUNK, FILE_HASH_MISMATCH, FILE_IDLE_SECS, FILE_MISSING, FILE_NOT_ALLOWED, FILE_NOT_FOUND, FILE_QUOTA, FILE_TOO_LARGE, HISTORY_DAYS, HUB_FILES_PER_PC, HUB_FILES_TOTAL, MAX_FILE, Ts, now,
+};
 use agentlan_store::rusqlite::{Connection, OptionalExtension, params};
 use agentlan_store::{meta_set, meta_u64};
 use anyhow::Result;
@@ -40,6 +45,10 @@ CREATE TABLE IF NOT EXISTS deliveries(
   state TEXT NOT NULL, updated TEXT NOT NULL, PRIMARY KEY(msg_id, recipient));
 CREATE TABLE IF NOT EXISTS pair_seq(sender TEXT NOT NULL, recipient TEXT NOT NULL, next INTEGER NOT NULL, PRIMARY KEY(sender, recipient));
 CREATE TABLE IF NOT EXISTS journal(msg_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS files(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, stored_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS uploads(machine_id TEXT NOT NULL, sha256 TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(machine_id, sha256));
+CREATE TABLE IF NOT EXISTS msg_files(msg_id TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(msg_id, sha256));
+CREATE INDEX IF NOT EXISTS msg_files_sha ON msg_files(sha256);
 "#;
 
 const FANOUT_CAP: usize = 10;
@@ -87,7 +96,7 @@ pub struct MachineRow {
 pub enum Cmd {
     Lookup { pubkey: String, reply: oneshot::Sender<Option<MachineRow>> },
     Enroll { pubkey: String, token: String, alias: String, reply: oneshot::Sender<Result<(String, String), String>> },
-    Connected { machine_id: String, cgen: u64, tx: mpsc::Sender<HubToNode>, kill: oneshot::Sender<()> },
+    Connected { machine_id: String, cgen: u64, tx: mpsc::Sender<HubToNode>, kill: oneshot::Sender<()>, files: bool },
     Frame { machine_id: String, cgen: u64, frame: NodeToHub },
     Disconnected { machine_id: String, cgen: u64 },
     Tick,
@@ -100,6 +109,19 @@ struct Conn {
     /// Deliveries only flow after this connection's resync completed (keeps FIFO).
     ready: bool,
     inflight: HashSet<(String, String)>,
+    /// The node announced `files`: the only kind of peer that may be sent file frames.
+    files: bool,
+}
+
+/// An upload in progress: one per (PC, digest), living only as long as its connection.
+struct Upload {
+    cgen: u64,
+    size: u64,
+    got: u64,
+    hasher: Sha256,
+    file: File,
+    path: PathBuf,
+    last: Instant,
 }
 
 /// Terminal rejection (reported to the sender) vs. storage failure (retry later).
@@ -126,10 +148,13 @@ pub struct Hub {
     pump_after: HashSet<String>,
     /// Next housekeeping run (agent expiry for silent PCs, trimming old history).
     housekeeping_at: Instant,
+    /// Complete files as `<sha256>`, unfinished uploads in `.partial/`.
+    files: PathBuf,
+    uploads: HashMap<(String, String), Upload>,
 }
 
 impl Hub {
-    pub fn new(db: Connection, lease: Duration) -> Result<Hub> {
+    pub fn new(db: Connection, lease: Duration, files: PathBuf) -> Result<Hub> {
         agentlan_store::migrate(&db, SCHEMA)?;
         // Recover the event sequence if a crash left meta behind the event log.
         let max_ev: i64 = db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?;
@@ -139,7 +164,7 @@ impl Hub {
         // Hub restart: nobody is connected yet. Sessions stay unconfirmed until nodes resync.
         db.execute("UPDATE agents SET state='lost', end_reason='hub_restart', readiness='detached' WHERE state='online'", [])?;
         db.execute("UPDATE machines SET state='lost' WHERE state='online'", [])?;
-        Ok(Hub {
+        let hub = Hub {
             db,
             lease,
             conns: HashMap::new(),
@@ -148,7 +173,11 @@ impl Hub {
             outq: Vec::new(),
             pump_after: HashSet::new(),
             housekeeping_at: Instant::now() + agentlan_proto::housekeeping_every().min(Duration::from_secs(60)),
-        })
+            files,
+            uploads: HashMap::new(),
+        };
+        hub.scan_files()?;
+        Ok(hub)
     }
 
     pub fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
@@ -159,9 +188,10 @@ impl Hub {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Connected { machine_id, cgen, tx, kill } => {
+            Cmd::Connected { machine_id, cgen, tx, kill, files } => {
                 if let Some(mut old) = self.conns.remove(&machine_id) {
                     info!("hub: {machine_id} reconnected (gen {} → {cgen}); closing old link", old.cgen);
+                    self.drop_uploads(&machine_id);
                     if let Some(k) = old.kill.take() {
                         let _ = k.send(());
                     }
@@ -172,11 +202,12 @@ impl Hub {
                     let _ = kill.send(());
                     return;
                 }
-                self.conns.insert(machine_id, Conn { cgen, tx, kill: Some(kill), ready: false, inflight: HashSet::new() });
+                self.conns.insert(machine_id, Conn { cgen, tx, kill: Some(kill), ready: false, inflight: HashSet::new(), files });
             }
             Cmd::Disconnected { machine_id, cgen } => {
                 if self.conns.get(&machine_id).is_some_and(|c| c.cgen == cgen) {
                     self.conns.remove(&machine_id);
+                    self.drop_uploads(&machine_id);
                     self.start_lease(&machine_id);
                     debug!("hub: {machine_id} disconnected; lease running");
                 }
@@ -205,6 +236,16 @@ impl Hub {
                             let _ = k.send(());
                         }
                     }
+                }
+                // Uploads of a connection that went away by another path, or gone quiet.
+                let stale: Vec<(String, String)> = self
+                    .uploads
+                    .iter()
+                    .filter(|((m, _), u)| !self.conns.get(m).is_some_and(|c| c.cgen == u.cgen) || u.last.elapsed() > Duration::from_secs(FILE_IDLE_SECS as u64))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in stale {
+                    self.drop_upload(&k);
                 }
                 if now_i >= self.housekeeping_at {
                     self.housekeeping_at = now_i + agentlan_proto::housekeeping_every();
@@ -303,6 +344,227 @@ impl Hub {
 
     fn send(&mut self, mid: &str, f: HubToNode) {
         self.outq.push((mid.to_string(), f));
+    }
+
+    /// Every file frame goes out here: an unknown frame type drops an older node's connection.
+    fn send_file(&mut self, mid: &str, f: HubToNode) {
+        if self.conns.get(mid).is_some_and(|c| c.files) {
+            self.send(mid, f);
+        } else {
+            debug!("hub: not sending a file frame to {mid}: it didn't announce `files`");
+        }
+    }
+
+    fn file_error(&mut self, mid: &str, sha256: &str, code: &str, msg: &str) {
+        self.send_file(mid, HubToNode::FileError { sha256: sha256.into(), code: code.into(), msg: msg.into() });
+    }
+
+    // ------------------------------------------------------------------ files (PROPOSAL §18)
+    // Disk can't roll back with the database, so: write, hash and rename a file before its row
+    // exists, delete a row before its file. Whatever a crash leaves is swept at startup.
+
+    fn file_path(&self, sha: &str) -> PathBuf {
+        debug_assert!(valid_sha256(sha));
+        self.files.join(sha)
+    }
+
+    /// At startup: forget unfinished uploads, files without a row and rows without a file.
+    fn scan_files(&self) -> Result<()> {
+        let partial = self.files.join(".partial");
+        let _ = fs::remove_dir_all(&partial);
+        fs::create_dir_all(&partial)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt; // owner-only: the data folder may be readable by others
+            fs::set_permissions(&self.files, fs::Permissions::from_mode(0o700))?;
+        }
+        let rows: HashSet<String> = self.db.prepare("SELECT sha256 FROM files")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for e in fs::read_dir(&self.files)?.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_file()) && !e.file_name().to_str().is_some_and(|n| rows.contains(n)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        for sha in rows.iter().filter(|h| !valid_sha256(h) || !self.files.join(h).is_file()) {
+            self.db.execute("DELETE FROM files WHERE sha256=?1", params![sha])?;
+        }
+        Ok(())
+    }
+
+    fn reserved(&self, mid: Option<&str>) -> u64 {
+        self.uploads.iter().filter(|((m, _), _)| mid.is_none_or(|x| x == m)).map(|(_, u)| u.size).sum()
+    }
+
+    fn drop_upload(&mut self, key: &(String, String)) {
+        if let Some(u) = self.uploads.remove(key) {
+            let path = u.path.clone();
+            drop(u); // close the handle first (Windows can't delete an open file)
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn drop_uploads(&mut self, mid: &str) {
+        let keys: Vec<_> = self.uploads.keys().filter(|(m, _)| m == mid).cloned().collect();
+        for k in keys {
+            self.drop_upload(&k);
+        }
+    }
+
+    fn file_offer(&mut self, mid: &str, sha: String, size: u64) -> Result<()> {
+        if !valid_sha256(&sha) {
+            self.file_error(mid, &sha, FILE_NOT_ALLOWED, "not a sha256 digest");
+            return Ok(());
+        }
+        if size > MAX_FILE {
+            self.file_error(mid, &sha, FILE_TOO_LARGE, &format!("files are limited to {MAX_FILE} bytes"));
+            return Ok(());
+        }
+        // A repeated offer restarts the upload: the old partial and its reservation go first.
+        self.drop_upload(&(mid.to_string(), sha.clone()));
+        // Open uploads per PC: as many as its quota holds at full size. Bounds open files, since
+        // many tiny offers would stay under the byte quota.
+        if self.uploads.keys().filter(|(m, _)| m == mid).count() as u64 >= HUB_FILES_PER_PC / MAX_FILE {
+            self.file_error(mid, &sha, FILE_QUOTA, "too many uploads at once from this PC");
+            return Ok(());
+        }
+        // Only this PC's own earlier upload counts: an offer never reveals anyone else's.
+        let mine: Option<u64> = self
+            .db
+            .query_row("SELECT f.size FROM uploads u JOIN files f USING(sha256) WHERE u.machine_id=?1 AND u.sha256=?2", params![mid, sha], |r| r.get::<_, i64>(0).map(|n| n as u64))
+            .optional()?;
+        // Only a complete copy counts (a power loss can leave one cut short; it's uploaded again).
+        if let Some(have) = mine.filter(|&n| n == size && fs::metadata(self.file_path(&sha)).is_ok_and(|m| m.is_file() && m.len() == n)) {
+            self.send_file(mid, HubToNode::FileWant { sha256: sha, offset: have });
+            return Ok(());
+        }
+        let per_pc: i64 = self.db.query_row("SELECT COALESCE(SUM(f.size),0) FROM uploads u JOIN files f USING(sha256) WHERE u.machine_id=?1", params![mid], |r| r.get(0))?;
+        let total: i64 = self.db.query_row("SELECT COALESCE(SUM(size),0) FROM files", [], |r| r.get(0))?;
+        if per_pc as u64 + self.reserved(Some(mid)) + size > HUB_FILES_PER_PC || total as u64 + self.reserved(None) + size > HUB_FILES_TOTAL {
+            self.file_error(mid, &sha, FILE_QUOTA, "the server's file storage is full for this PC or in total");
+            return Ok(());
+        }
+        let path = self.files.join(".partial").join(data_encoding::HEXLOWER.encode(&rand::random::<[u8; 16]>()));
+        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("hub: can't create a partial upload in {}: {e}", path.display());
+                self.file_error(mid, &sha, FILE_NOT_ALLOWED, "the server can't store files right now");
+                return Ok(());
+            }
+        };
+        let Some(cgen) = self.conns.get(mid).map(|c| c.cgen) else { return Ok(()) };
+        self.uploads.insert((mid.to_string(), sha.clone()), Upload { cgen, size, got: 0, hasher: Sha256::new(), file, path, last: Instant::now() });
+        self.send_file(mid, HubToNode::FileWant { sha256: sha, offset: 0 });
+        Ok(())
+    }
+
+    fn file_chunk(&mut self, mid: &str, sha: String, offset: u64, data: &str) -> Result<()> {
+        let key = (mid.to_string(), sha.clone());
+        let cgen = self.conns.get(mid).map(|c| c.cgen);
+        let bytes = data_encoding::BASE64.decode(data.as_bytes()).ok().filter(|b| b.len() <= FILE_CHUNK);
+        let ok = match (self.uploads.get(&key), &bytes) {
+            (Some(u), Some(b)) => Some(u.cgen) == cgen && u.got == offset && u.got + b.len() as u64 <= u.size && (!b.is_empty() || u.size == 0),
+            _ => false,
+        };
+        let Some(bytes) = bytes.filter(|_| ok) else {
+            self.drop_upload(&key);
+            self.file_error(mid, &sha, FILE_NOT_ALLOWED, "no open offer here, or the chunk is not the next one");
+            return Ok(());
+        };
+        let u = self.uploads.get_mut(&key).expect("checked above");
+        if let Err(e) = u.file.write_all(&bytes) {
+            warn!("hub: writing an upload failed: {e}");
+            self.drop_upload(&key);
+            self.file_error(mid, &sha, FILE_NOT_ALLOWED, "the server can't store files right now");
+            return Ok(());
+        }
+        u.hasher.update(&bytes);
+        u.got += bytes.len() as u64;
+        u.last = Instant::now();
+        if u.got < u.size {
+            let offset = u.got;
+            self.send_file(mid, HubToNode::FileWant { sha256: sha, offset });
+            return Ok(());
+        }
+        let u = self.uploads.remove(&key).expect("checked above");
+        let matches = data_encoding::HEXLOWER.encode(&u.hasher.finalize()) == sha;
+        let (path, size) = (u.path, u.size);
+        // On disk before the sender is told it's stored (it then deletes its copy).
+        if let Err(e) = u.file.sync_all() {
+            warn!("hub: syncing an upload failed: {e}");
+            let _ = fs::remove_file(&path);
+            self.file_error(mid, &sha, FILE_NOT_ALLOWED, "the server can't store files right now");
+            return Ok(());
+        }
+        drop(u.file);
+        if !matches {
+            let _ = fs::remove_file(&path);
+            self.file_error(mid, &sha, FILE_HASH_MISMATCH, "the bytes don't match the digest");
+            return Ok(());
+        }
+        let dest = self.file_path(&sha);
+        // Same digest means same bytes: a complete copy already there makes the partial a
+        // duplicate; one cut short (e.g. by a power loss) is replaced by the verified bytes.
+        let renamed = !dest.metadata().is_ok_and(|m| m.len() == size);
+        if renamed { fs::rename(&path, &dest) } else { fs::remove_file(&path) }?;
+        // The rename too, before the sender drops its copy. A filesystem that can't sync folders
+        // is fine; a real error fails the upload like any other disk error here (the send is
+        // refused with the reason), and a copy that only this upload placed goes.
+        #[cfg(unix)]
+        if let Err(e) = File::open(&self.files).and_then(|d| d.sync_all())
+            && !matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput)
+        {
+            warn!("hub: syncing the files folder failed: {e}");
+            let tracked: Option<i64> = self.db.query_row("SELECT 1 FROM files WHERE sha256=?1", params![sha], |r| r.get(0)).optional()?;
+            if renamed && tracked.is_none() {
+                let _ = fs::remove_file(&dest);
+            }
+            self.file_error(mid, &sha, FILE_NOT_ALLOWED, "the server can't store files right now");
+            return Ok(());
+        }
+        let t = now().to_rfc3339();
+        self.db.execute("INSERT OR IGNORE INTO files(sha256, size, stored_at) VALUES(?1,?2,?3)", params![sha, size as i64, t])?;
+        self.db.execute("INSERT OR REPLACE INTO uploads(machine_id, sha256, at) VALUES(?1,?2,?3)", params![mid, sha, t])?;
+        self.send_file(mid, HubToNode::FileStored { sha256: sha });
+        Ok(())
+    }
+
+    /// Download: one chunk per request, only to a PC with a delivery of an unexpired message
+    /// that references the file, or that uploaded it.
+    fn file_download(&mut self, mid: &str, sha: String, offset: u64) -> Result<()> {
+        let allowed = valid_sha256(&sha)
+            && self
+                .db
+                .query_row(
+                    "SELECT 1 WHERE EXISTS(SELECT 1 FROM uploads WHERE machine_id=?1 AND sha256=?2)
+                        OR EXISTS(SELECT 1 FROM msg_files f JOIN messages m USING(msg_id) JOIN deliveries d USING(msg_id)
+                                  WHERE f.sha256=?2 AND d.machine_id=?1 AND m.expires_at > ?3)",
+                    params![mid, sha, now().to_rfc3339()],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+        if !allowed {
+            self.file_error(mid, &sha, FILE_NOT_ALLOWED, "this PC has no message that carries that file");
+            return Ok(());
+        }
+        let size: Option<i64> = self.db.query_row("SELECT size FROM files WHERE sha256=?1", params![sha], |r| r.get(0)).optional()?;
+        let read = size.and_then(|n| {
+            let size = n as u64;
+            if offset > size || (offset == size && size != 0) {
+                return Some(Err(()));
+            }
+            let mut buf = vec![0u8; (size - offset).min(FILE_CHUNK as u64) as usize];
+            let mut f = File::open(self.file_path(&sha)).ok()?;
+            f.seek(SeekFrom::Start(offset)).ok()?;
+            f.read_exact(&mut buf).ok()?;
+            Some(Ok((buf, size)))
+        });
+        match read {
+            None => self.file_error(mid, &sha, FILE_NOT_FOUND, "the server no longer has that file"),
+            Some(Err(())) => self.file_error(mid, &sha, FILE_NOT_ALLOWED, "offset is past the end of the file"),
+            Some(Ok((buf, size))) => self.send_file(mid, HubToNode::FileChunk { sha256: sha, offset, data: data_encoding::BASE64.encode(&buf), size }),
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------ delivery pump
@@ -510,6 +772,20 @@ impl Hub {
         self.db.execute("DELETE FROM events WHERE ts < ?1 AND seq < (SELECT MAX(seq) FROM events)", params![keep])?;
         self.db.execute("DELETE FROM journal WHERE json_extract(body, '$.createdAt') < ?1", params![keep])?;
         self.db.execute("DELETE FROM invites WHERE used_by IS NULL AND expires < ?1", params![at])?;
+        // Files live as long as an unexpired message refers to them; an upload nobody refers
+        // to goes after an hour. Rows first, then disk.
+        let upload_cutoff = (chrono::DateTime::parse_from_rfc3339(&at)?.to_utc() - chrono::Duration::hours(1)).to_rfc3339();
+        self.db.execute("DELETE FROM msg_files WHERE msg_id NOT IN (SELECT msg_id FROM messages WHERE expires_at > ?1)", params![at])?;
+        self.db.execute("DELETE FROM uploads WHERE at < ?1 AND sha256 NOT IN (SELECT sha256 FROM msg_files)", params![upload_cutoff])?;
+        let mut st = self.db.prepare("SELECT sha256 FROM files WHERE sha256 NOT IN (SELECT sha256 FROM uploads) AND sha256 NOT IN (SELECT sha256 FROM msg_files)")?;
+        let unused: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        drop(st);
+        for sha in unused {
+            self.db.execute("DELETE FROM files WHERE sha256=?1", params![sha])?;
+            if valid_sha256(&sha) {
+                let _ = fs::remove_file(self.file_path(&sha));
+            }
+        }
         Ok(())
     }
 
@@ -557,6 +833,13 @@ impl Hub {
     fn on_frame(&mut self, mid: &str, frame: NodeToHub) -> Result<()> {
         match frame {
             NodeToHub::Hello { .. } | NodeToHub::Enroll { .. } | NodeToHub::Pong { .. } => {}
+            // A connection that didn't announce `files` gets no side effects from file frames.
+            NodeToHub::FileOffer { .. } | NodeToHub::FileChunk { .. } | NodeToHub::FileWant { .. } | NodeToHub::FileError { .. }
+                if !self.conns.get(mid).is_some_and(|c| c.files) => {}
+            NodeToHub::FileOffer { sha256, size } => self.file_offer(mid, sha256, size)?,
+            NodeToHub::FileChunk { sha256, offset, data } => self.file_chunk(mid, sha256, offset, &data)?,
+            NodeToHub::FileWant { sha256, offset } => self.file_download(mid, sha256, offset)?,
+            NodeToHub::FileError { sha256, .. } => self.drop_upload(&(mid.to_string(), sha256)),
             NodeToHub::Ping { n } => self.send(mid, HubToNode::Pong { n }),
             NodeToHub::MachineInfo { reported } => {
                 self.db.execute("UPDATE machines SET reported=?1 WHERE machine_id=?2", params![serde_json::to_string(&reported)?, mid])?;
@@ -817,6 +1100,20 @@ impl Hub {
             return Err(SubmitErr::Reject("EXPIRED", format!("message {} expired at {} before it reached the server", env.id, env.expires_at)));
         }
 
+        // A message never arrives before its file: this PC must have uploaded every file it names.
+        let hashes = file_hashes(&env);
+        for h in &hashes {
+            let held = valid_sha256(h)
+                && self
+                    .db
+                    .query_row("SELECT 1 FROM uploads u JOIN files USING(sha256) WHERE u.machine_id=?1 AND u.sha256=?2", params![mid, h], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+            if !held {
+                return Err(SubmitErr::Reject(FILE_MISSING, format!("file {h} was not uploaded by this PC")));
+            }
+        }
+
         let all = self.agent_records("WHERE a.retired=0", None)?;
         let remote = |a: &&AgentRecord| a.machine_id != mid && a.profile.agent_id != agent_id;
         let online = |a: &&AgentRecord| a.state == PresenceState::Online;
@@ -883,6 +1180,9 @@ impl Hub {
             "INSERT INTO messages(msg_id, from_agent, origin_machine, envelope, remote_count, created_at, expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![env.id, agent_id, mid, serde_json::to_string(&env)?, recips.len() as i64, env.created_at.to_rfc3339(), env.expires_at.to_rfc3339()],
         )?;
+        for h in &hashes {
+            self.db.execute("INSERT OR IGNORE INTO msg_files(msg_id, sha256) VALUES(?1,?2)", params![env.id, h])?;
+        }
         for r in &recips {
             let seq: i64 = self.db.query_row(
                 "INSERT INTO pair_seq(sender, recipient, next) VALUES(?1,?2,1)
@@ -905,8 +1205,12 @@ mod tests {
     use super::*;
     use agentlan_proto::wire::AttachedSession;
 
+    fn test_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("agentlan-hub-test-{}", data_encoding::HEXLOWER.encode(&rand::random::<[u8; 8]>())))
+    }
+
     fn hub() -> Hub {
-        Hub::new(Connection::open_in_memory().unwrap(), Duration::from_secs(10)).unwrap()
+        Hub::new(Connection::open_in_memory().unwrap(), Duration::from_secs(10), test_dir()).unwrap()
     }
 
     fn machine(h: &Hub, mid: &str, last_seen: &str) {
@@ -1035,5 +1339,332 @@ mod tests {
         assert_eq!(col(&h, "SELECT CAST(seq AS TEXT) FROM events WHERE seq <= 101 ORDER BY seq"), ["101"]);
         assert_eq!(col(&h, "SELECT msg_id FROM journal"), ["j_new"]);
         assert_eq!(col(&h, "SELECT token_hash FROM invites ORDER BY token_hash"), ["i_open", "i_used"]);
+    }
+
+    // ------------------------------------------------------------------ file transfer
+
+    use agentlan_proto::amf::MT_FILE_REF;
+    use agentlan_proto::{FILE_CHUNK, HUB_FILES_TOTAL, MAX_FILE};
+
+    fn connect(h: &mut Hub, mid: &str, cgen: u64, files: bool) -> mpsc::Receiver<HubToNode> {
+        let (tx, rx) = mpsc::channel(1024);
+        let (kill, _) = oneshot::channel();
+        h.handle(Cmd::Connected { machine_id: mid.into(), cgen, tx, kill, files });
+        rx
+    }
+
+    fn send_frame(h: &mut Hub, mid: &str, cgen: u64, frame: NodeToHub) {
+        h.handle(Cmd::Frame { machine_id: mid.into(), cgen, frame });
+    }
+
+    fn got(rx: &mut mpsc::Receiver<HubToNode>) -> Vec<HubToNode> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn sha(b: &[u8]) -> String {
+        data_encoding::HEXLOWER.encode(&Sha256::digest(b))
+    }
+
+    fn bytes(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 7 + 3) as u8).collect()
+    }
+
+    /// Offer, then answer every `FileWant` with the next chunk. Returns the last reply.
+    fn upload_raw(h: &mut Hub, rx: &mut mpsc::Receiver<HubToNode>, mid: &str, cgen: u64, digest: &str, body: &[u8]) -> HubToNode {
+        send_frame(h, mid, cgen, NodeToHub::FileOffer { sha256: digest.into(), size: body.len() as u64 });
+        loop {
+            let reply = got(rx).pop().expect("a reply");
+            let HubToNode::FileWant { offset, .. } = reply else { return reply };
+            if offset as usize >= body.len() {
+                return reply;
+            }
+            let end = (offset as usize + FILE_CHUNK).min(body.len());
+            let data = data_encoding::BASE64.encode(&body[offset as usize..end]);
+            send_frame(h, mid, cgen, NodeToHub::FileChunk { sha256: digest.into(), offset, data });
+        }
+    }
+
+    fn upload(h: &mut Hub, rx: &mut mpsc::Receiver<HubToNode>, mid: &str, cgen: u64, body: &[u8]) -> String {
+        let d = sha(body);
+        assert_eq!(upload_raw(h, rx, mid, cgen, &d, body), HubToNode::FileStored { sha256: d.clone() });
+        d
+    }
+
+    fn code(f: &HubToNode) -> &str {
+        match f {
+            HubToNode::FileError { code, .. } => code,
+            other => panic!("expected a FileError, got {other:?}"),
+        }
+    }
+
+    fn partials(h: &Hub) -> usize {
+        fs::read_dir(h.files.join(".partial")).unwrap().count()
+    }
+
+    fn mail_with(id: &str, from: &str, to: &str, digests: &[&str]) -> Amf {
+        let parts: Vec<_> = digests.iter().map(|d| serde_json::json!({"mediaType": MT_FILE_REF, "filename": "x.bin", "data": {"path": "x.bin", "sha256": d}})).collect();
+        serde_json::from_value(serde_json::json!({
+            "amf": "1.0", "id": id, "threadId": id, "from": {"agent": from, "origin": "agent"}, "to": {"kind": "agent", "agent": to},
+            "intent": "chat", "subject": "hi", "parts": parts, "createdAt": now(), "expiresAt": now() + chrono::Duration::hours(24),
+        }))
+        .unwrap()
+    }
+
+    fn two_pcs() -> Hub {
+        let mut h = hub();
+        let t = now().to_rfc3339();
+        for (m, a) in [("m1", "a1"), ("m2", "b1")] {
+            machine(&h, m, &t);
+            h.upsert_profile(m, &prof(a, AgentMode::Interactive)).unwrap();
+        }
+        h
+    }
+
+    #[test]
+    fn an_offer_never_reveals_another_pcs_upload() {
+        let mut h = two_pcs();
+        let (mut r1, mut r2) = (connect(&mut h, "m1", 1, true), connect(&mut h, "m2", 2, true));
+        let body = bytes(1000);
+        let d = upload(&mut h, &mut r1, "m1", 1, &body);
+        send_frame(&mut h, "m2", 2, NodeToHub::FileOffer { sha256: d.clone(), size: 1000 });
+        assert_eq!(got(&mut r2), [HubToNode::FileWant { sha256: d.clone(), offset: 0 }], "m2 is asked for the whole file");
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: d.clone(), size: 1000 });
+        assert_eq!(got(&mut r1), [HubToNode::FileWant { sha256: d, offset: 1000 }], "m1 already has it stored");
+    }
+
+    #[test]
+    fn a_chunk_that_is_not_the_next_one_is_refused_and_ends_the_upload() {
+        let mut h = two_pcs();
+        let mut r1 = connect(&mut h, "m1", 1, true);
+        let d = sha(b"x");
+        let chunk = |offset| NodeToHub::FileChunk { sha256: d.clone(), offset, data: data_encoding::BASE64.encode(b"x") };
+        send_frame(&mut h, "m1", 1, chunk(0));
+        assert_eq!(code(&got(&mut r1)[0]), "NOT_ALLOWED", "no offer yet");
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: d.clone(), size: 600_000 });
+        got(&mut r1);
+        send_frame(&mut h, "m1", 1, chunk(5));
+        assert_eq!(code(&got(&mut r1)[0]), "NOT_ALLOWED");
+        assert_eq!((h.reserved(None), partials(&h)), (0, 0), "the partial is gone");
+        send_frame(&mut h, "m1", 1, chunk(0));
+        assert_eq!(code(&got(&mut r1)[0]), "NOT_ALLOWED", "the offer is over");
+    }
+
+    #[test]
+    fn a_dropped_connection_discards_the_partial_and_the_next_offer_starts_at_zero() {
+        let mut h = two_pcs();
+        let mut r1 = connect(&mut h, "m1", 1, true);
+        let body = bytes(600_000);
+        let d = sha(&body);
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: d.clone(), size: 600_000 });
+        send_frame(&mut h, "m1", 1, NodeToHub::FileChunk { sha256: d.clone(), offset: 0, data: data_encoding::BASE64.encode(&body[..FILE_CHUNK]) });
+        assert_eq!(got(&mut r1).pop(), Some(HubToNode::FileWant { sha256: d.clone(), offset: FILE_CHUNK as u64 }));
+        h.handle(Cmd::Disconnected { machine_id: "m1".into(), cgen: 1 });
+        assert_eq!((h.reserved(None), partials(&h)), (0, 0));
+        let mut r1 = connect(&mut h, "m1", 2, true);
+        send_frame(&mut h, "m1", 2, NodeToHub::FileOffer { sha256: d.clone(), size: 600_000 });
+        assert_eq!(got(&mut r1), [HubToNode::FileWant { sha256: d, offset: 0 }]);
+    }
+
+    #[test]
+    fn a_hash_mismatch_leaves_no_file_behind() {
+        let mut h = two_pcs();
+        let mut r1 = connect(&mut h, "m1", 1, true);
+        let claimed = sha(b"aaaa");
+        let reply = upload_raw(&mut h, &mut r1, "m1", 1, &claimed, b"aaab");
+        assert_eq!(code(&reply), "HASH_MISMATCH");
+        assert_eq!((h.reserved(None), partials(&h)), (0, 0));
+        assert!(col(&h, "SELECT sha256 FROM files").is_empty() && !h.files.join(&claimed).exists());
+        assert!(!fs::read_dir(&h.files).unwrap().flatten().any(|e| e.path().is_file()), "no stray file");
+    }
+
+    #[test]
+    fn quotas_count_reservations_and_release_them() {
+        let mut h = hub();
+        let t = now().to_rfc3339();
+        let per_pc = (agentlan_proto::HUB_FILES_PER_PC / MAX_FILE) as usize;
+        let mut rxs = vec![];
+        for i in 1..=6 {
+            machine(&h, &format!("m{i}"), &t);
+            rxs.push(connect(&mut h, &format!("m{i}"), i, true));
+        }
+        let mut offer = |h: &mut Hub, i: usize, n: u32| {
+            let d = sha(&n.to_be_bytes());
+            send_frame(h, &format!("m{i}"), i as u64, NodeToHub::FileOffer { sha256: d, size: MAX_FILE });
+            got(&mut rxs[i - 1]).pop().unwrap()
+        };
+        for n in 0..per_pc as u32 {
+            assert!(matches!(offer(&mut h, 1, n), HubToNode::FileWant { offset: 0, .. }));
+        }
+        assert_eq!(code(&offer(&mut h, 1, 999)), "QUOTA", "per PC");
+        h.handle(Cmd::Disconnected { machine_id: "m1".into(), cgen: 1 });
+        assert_eq!(h.reserved(None), 0);
+        // Total: other PCs fill the server until its cap, well before each reaches its own.
+        let mut granted = 0;
+        for n in 0..1000u32 {
+            let i = 2 + n as usize % 5;
+            match offer(&mut h, i, 10_000 + n) {
+                HubToNode::FileWant { .. } => granted += 1,
+                f => {
+                    assert_eq!(code(&f), "QUOTA");
+                    break;
+                }
+            }
+        }
+        assert_eq!(granted, (HUB_FILES_TOTAL / MAX_FILE) as usize, "total");
+        assert_eq!(code(&{
+            send_frame(&mut h, "m2", 2, NodeToHub::FileOffer { sha256: sha(b"big"), size: MAX_FILE + 1 });
+            got(&mut rxs[1]).pop().unwrap()
+        }), "TOO_LARGE");
+    }
+
+    #[test]
+    fn a_copy_cut_short_is_uploaded_again() {
+        let mut h = two_pcs();
+        let mut rx = connect(&mut h, "m1", 1, true);
+        let d = upload(&mut h, &mut rx, "m1", 1, b"complete bytes");
+        // Complete: offering it again is answered with its full length (nothing to send).
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: d.clone(), size: 14 });
+        assert_eq!(got(&mut rx).pop(), Some(HubToNode::FileWant { sha256: d.clone(), offset: 14 }));
+        // Cut short (e.g. by a power loss): the upload starts again and repairs it.
+        fs::write(h.files.join(&d), b"compl").unwrap();
+        assert_eq!(upload(&mut h, &mut rx, "m1", 1, b"complete bytes"), d);
+        assert_eq!(fs::read(h.files.join(&d)).unwrap(), b"complete bytes");
+    }
+
+    #[test]
+    fn file_frames_need_files_and_open_uploads_are_capped() {
+        let mut h = hub();
+        let t = now().to_rfc3339();
+        machine(&h, "m1", &t);
+        machine(&h, "m2", &t);
+        // A connection that didn't announce `files`: no reply, nothing reserved.
+        let mut old = connect(&mut h, "m1", 1, false);
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: sha(b"x"), size: 1 });
+        assert!(got(&mut old).is_empty());
+        assert_eq!(h.reserved(None), 0);
+        // Tiny offers stay far under the byte quota, but open uploads per PC are capped.
+        let mut rx = connect(&mut h, "m2", 2, true);
+        let cap = (HUB_FILES_PER_PC / MAX_FILE) as u32;
+        for n in 0..cap {
+            send_frame(&mut h, "m2", 2, NodeToHub::FileOffer { sha256: sha(&n.to_be_bytes()), size: 1 });
+            assert!(matches!(got(&mut rx).pop(), Some(HubToNode::FileWant { .. })));
+        }
+        send_frame(&mut h, "m2", 2, NodeToHub::FileOffer { sha256: sha(b"one more"), size: 1 });
+        assert_eq!(code(&got(&mut rx).pop().unwrap()), "QUOTA");
+    }
+
+    #[test]
+    fn submit_needs_the_file_uploaded_by_the_same_pc() {
+        let mut h = two_pcs();
+        let (mut r1, mut r2) = (connect(&mut h, "m1", 1, true), connect(&mut h, "m2", 2, true));
+        let mine = upload(&mut h, &mut r1, "m1", 1, b"mine");
+        let theirs = upload(&mut h, &mut r2, "m2", 2, b"theirs");
+        let reject = |h: &mut Hub, id: &str, d: &str| match h.submit("m1", "a1", mail_with(id, "a1", "b1", &[d]), &[], &[]) {
+            Err(SubmitErr::Reject(c, _)) => c,
+            _ => panic!("accepted {d}"),
+        };
+        assert_eq!(reject(&mut h, "m_other", &theirs), "FILE_MISSING", "another PC's upload doesn't count");
+        assert_eq!(reject(&mut h, "m_none", &sha(b"nothing")), "FILE_MISSING");
+        assert_eq!(reject(&mut h, "m_bad", "../etc/passwd"), "FILE_MISSING");
+        assert!(col(&h, "SELECT msg_id FROM messages").is_empty());
+        assert!(h.submit("m1", "a1", mail_with("m_ok", "a1", "b1", &[&mine]), &[], &[]).is_ok());
+        assert_eq!(col(&h, "SELECT msg_id || sha256 FROM msg_files"), [format!("m_ok{mine}")]);
+    }
+
+    #[test]
+    fn only_a_pc_with_a_delivery_may_download() {
+        let mut h = two_pcs();
+        machine(&h, "m3", &now().to_rfc3339());
+        let (mut r1, mut r2, mut r3) = (connect(&mut h, "m1", 1, true), connect(&mut h, "m2", 2, true), connect(&mut h, "m3", 3, true));
+        let body = bytes(300_000);
+        let d = upload(&mut h, &mut r1, "m1", 1, &body);
+        h.in_txn(|h| h.submit("m1", "a1", mail_with("m_1", "a1", "b1", &[&d]), &[], &[]).map_err(|_| anyhow::anyhow!("submit"))).unwrap();
+        let want = |h: &mut Hub, rx: &mut mpsc::Receiver<HubToNode>, mid: &str, cgen, offset| {
+            send_frame(h, mid, cgen, NodeToHub::FileWant { sha256: d.clone(), offset });
+            got(rx).pop().unwrap()
+        };
+        assert_eq!(code(&want(&mut h, &mut r3, "m3", 3, 0)), "NOT_ALLOWED", "no delivery");
+        let mut all = vec![];
+        for offset in [0, FILE_CHUNK as u64] {
+            let HubToNode::FileChunk { data, size, offset: o, .. } = want(&mut h, &mut r2, "m2", 2, offset) else { panic!("no chunk") };
+            assert_eq!((o, size), (offset, 300_000));
+            all.extend(data_encoding::BASE64.decode(data.as_bytes()).unwrap());
+        }
+        assert_eq!(all, body);
+        assert!(matches!(want(&mut h, &mut r1, "m1", 1, 0), HubToNode::FileChunk { .. }), "the uploader may too");
+        assert_eq!(code(&want(&mut h, &mut r2, "m2", 2, 300_001)), "NOT_ALLOWED", "past the end");
+        fs::remove_file(h.files.join(&d)).unwrap();
+        assert_eq!(code(&want(&mut h, &mut r2, "m2", 2, 0)), "NOT_FOUND");
+        h.db.execute("UPDATE messages SET expires_at=?1", params![(now() - chrono::Duration::hours(1)).to_rfc3339()]).unwrap();
+        assert_eq!(code(&want(&mut h, &mut r2, "m2", 2, 0)), "NOT_ALLOWED", "the message expired");
+    }
+
+    #[test]
+    fn cleanup_keeps_a_file_until_every_message_and_upload_that_needs_it_is_gone() {
+        let mut h = two_pcs();
+        let mut r1 = connect(&mut h, "m1", 1, true);
+        let shared = upload(&mut h, &mut r1, "m1", 1, b"shared");
+        let orphan = upload(&mut h, &mut r1, "m1", 1, b"orphan");
+        let fresh = upload(&mut h, &mut r1, "m1", 1, b"fresh");
+        for id in ["m_a", "m_b"] {
+            h.submit("m1", "a1", mail_with(id, "a1", "b1", &[&shared]), &[], &[]).ok().unwrap();
+        }
+        let old = (now() - chrono::Duration::hours(2)).to_rfc3339();
+        h.db.execute("UPDATE uploads SET at=?1 WHERE sha256 != ?2", params![old, fresh]).unwrap();
+        let exists = |h: &Hub, d: &str| h.files.join(d).exists();
+        let expire = |h: &Hub, id: &str| h.db.execute("UPDATE messages SET expires_at=?1 WHERE msg_id=?2", params![(now() - chrono::Duration::minutes(1)).to_rfc3339(), id]).unwrap();
+
+        h.housekeeping(now()).unwrap();
+        assert!(exists(&h, &shared) && exists(&h, &fresh), "referenced, and a fresh upload, stay");
+        assert!(!exists(&h, &orphan), "an hour-old upload nothing refers to goes");
+        expire(&h, "m_a");
+        h.housekeeping(now()).unwrap();
+        assert!(exists(&h, &shared), "m_b still needs it");
+        expire(&h, "m_b");
+        h.housekeeping(now()).unwrap();
+        assert!(!exists(&h, &shared));
+        assert_eq!(col(&h, "SELECT sha256 FROM files"), std::slice::from_ref(&fresh));
+        assert_eq!(col(&h, "SELECT sha256 FROM uploads"), [fresh]);
+        assert!(col(&h, "SELECT msg_id FROM msg_files").is_empty());
+    }
+
+    #[test]
+    fn no_file_frame_goes_to_a_connection_that_did_not_announce_files() {
+        let mut h = two_pcs();
+        let mut old = connect(&mut h, "m1", 1, false);
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: sha(b"x"), size: 1 });
+        send_frame(&mut h, "m1", 1, NodeToHub::FileWant { sha256: sha(b"x"), offset: 0 });
+        send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: "bad".into(), size: 1 });
+        assert!(got(&mut old).is_empty());
+    }
+
+    #[test]
+    fn startup_sweeps_what_a_crash_leaves() {
+        let dir = test_dir();
+        fs::create_dir_all(dir.join(".partial")).unwrap();
+        let (kept, orphan, lost) = (sha(b"kept"), sha(b"orphan"), sha(b"lost"));
+        fs::write(dir.join(".partial/unfinished"), b"x").unwrap();
+        fs::write(dir.join(&kept), b"kept").unwrap();
+        fs::write(dir.join(&orphan), b"orphan").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        agentlan_store::migrate(&db, SCHEMA).unwrap();
+        for (d, n) in [(&kept, 4), (&lost, 4)] {
+            db.execute("INSERT INTO files(sha256, size, stored_at) VALUES(?1,?2,'t')", params![d, n]).unwrap();
+        }
+        let h = Hub::new(db, Duration::from_secs(10), dir.clone()).unwrap();
+        assert_eq!(col(&h, "SELECT sha256 FROM files"), std::slice::from_ref(&kept));
+        assert!(dir.join(&kept).exists() && !dir.join(&orphan).exists() && partials(&h) == 0);
+    }
+
+    #[test]
+    fn a_repeated_offer_restarts_the_upload_without_reserving_twice() {
+        let mut h = two_pcs();
+        let mut r1 = connect(&mut h, "m1", 1, true);
+        let d = sha(b"x");
+        for _ in 0..2 {
+            send_frame(&mut h, "m1", 1, NodeToHub::FileOffer { sha256: d.clone(), size: 600_000 });
+            assert_eq!(got(&mut r1), [HubToNode::FileWant { sha256: d.clone(), offset: 0 }]);
+        }
+        assert_eq!((h.reserved(None), partials(&h)), (600_000, 1));
     }
 }

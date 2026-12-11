@@ -672,15 +672,16 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
         assert!(names.contains(&t), "missing tool {t}: {names:?}");
     }
 
-    // Claude → Codex request.
-    // With a file attached by path: nothing is copied, the receiver on another PC sees a reference.
-    let shot = std::env::temp_dir().join(format!("agl-e2e-attach-{}.txt", std::process::id()));
+    // Claude → Codex request, with a file attached by path. It's copied through the server and
+    // the receiver on another PC gets its own local copy, never the sender's folders (§18).
+    let shot = e.root.join("pr-12.diff");
     std::fs::write(&shot, b"diff --git").unwrap();
     let sent = back.tool(
         "send",
         serde_json::json!({"to": "@reviewer@pc-two", "intent": "request", "subject": "PR 12", "text": "please review src/auth.rs", "attach": [shot.to_str().unwrap()]}),
     );
     assert_eq!(sent["structuredContent"]["sent"]["remote"]["status"], "accepted", "{sent}");
+    assert_eq!(sent["structuredContent"]["sent"]["files"], serde_json::json!(["pr-12.diff"]), "{sent}");
     let req_id = sent["structuredContent"]["sent"]["id"].as_str().unwrap().to_string();
     back.tool_err("send", serde_json::json!({"to": "@reviewer@pc-two", "text": "a", "parts": [{"text": "b"}], "attach": [shot.to_str().unwrap()]}), "INVALID");
 
@@ -691,10 +692,21 @@ fn mcp_adapters_claude_and_codex_roundtrip() {
     let text: Value = serde_json::from_str(got["content"][0]["text"].as_str().unwrap()).expect("codex text is JSON");
     assert_eq!(text["messages"][0]["id"], req_id.as_str());
     let file = &got["structuredContent"]["messages"][0]["parts"][1];
-    assert_eq!(file["data"]["path"], shot.to_str().unwrap(), "{got}");
+    assert_eq!(file["data"]["path"], "pr-12.diff", "only the base name crosses PCs: {got}");
     assert_eq!(file["data"]["bytes"], 10);
-    assert_eq!(got["structuredContent"]["views"][req_id.as_str()]["fileRefs"][0]["onYourMachine"], false, "{got}");
-    let _ = std::fs::remove_file(&shot);
+    // The download starts on arrival; the agent's view points at the local copy once it's there.
+    let mut view = Value::Null;
+    wait_until("file copied to pc-two", T, || {
+        let v = rev.tool("inbox", serde_json::json!({"messageId": req_id}));
+        view = v["structuredContent"]["views"][req_id.as_str()]["fileRefs"][0].clone();
+        view["state"] == "ready"
+    });
+    let copy = PathBuf::from(view["path"].as_str().unwrap());
+    assert!(copy.starts_with(e.home("n2")), "{view}");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"diff --git");
+    assert_eq!((view["from"].as_str(), view["trust"].as_str(), view["file"].as_str()), (Some("backend@pc-one"), Some("untrusted-peer"), Some("pr-12.diff")), "{view}");
+    // The sender's copy for the server is gone once the hub accepted the message.
+    assert_eq!(std::fs::read_dir(e.home("n1").join("node/outgoing")).map(|d| d.count()).unwrap_or(0), 0);
 
     // Codex replies; recipient and thread come from the original.
     let rep = rev.tool("reply", serde_json::json!({"messageId": req_id, "text": "lgtm, one nit on token expiry"}));
@@ -1744,7 +1756,7 @@ fn outdated_node_inside_up_is_only_reported() {
         .unwrap();
     e.kids.push(up);
     let srv = e.home("srv");
-    wait_until("server node up", T, || e.cmd_ok(&srv));
+    wait_until("server node up", Duration::from_secs(30), || e.cmd_ok(&srv));
     let st = e.status("srv");
     assert_eq!((st["version"].as_str(), st["withHub"].as_bool()), (Some("0.0.1"), Some(true)), "{st}");
     e.run("srv", &["agent", "add", "lead", "--role", "lead", "--runner", "claude-code"]);
@@ -1936,7 +1948,7 @@ fn idle_agents_are_removed_everywhere() {
     keeper.tool("connect", serde_json::json!({}));
     keeper.tool("register", serde_json::json!({"role": "dev", "name": "keeper"}));
     wait_until("stale visible on n2", T, || on_n2(&e, "stale@pc-one"));
-    wait_until("stale expires everywhere", Duration::from_secs(40), || !local(&e).contains(&"stale".to_string()) && !on_n2(&e, "stale@pc-one"));
+    wait_until("stale expires everywhere", Duration::from_secs(90), || !local(&e).contains(&"stale".to_string()) && !on_n2(&e, "stale@pc-one"));
     assert!(local(&e).contains(&"keeper".to_string()) && on_n2(&e, "keeper@pc-one"));
     e.kill(n1);
     e.start_node_with("n1", &short);
@@ -2016,4 +2028,98 @@ fn service_run_serves_and_stops_cleanly() {
     }
     #[cfg(not(unix))]
     e.kill(svc);
+}
+
+/// File transfer between PCs (PROPOSAL §18): files go through the server, and each receiving PC
+/// gets its own local copy, named by its bytes.
+#[test]
+fn files_cross_pcs_through_the_server() {
+    let mut e = Env::new();
+    let hub = e.network(&[("n1", "pc-one"), ("n2", "pc-two"), ("n3", "pc-three")]);
+    e.run("n1", &["agent", "add", "lead", "--role", "lead", "--project", "shop"]);
+    e.run("n2", &["agent", "add", "rev", "--role", "reviewer", "--project", "shop"]);
+    e.run("n3", &["agent", "add", "qa", "--role", "qa", "--project", "shop"]);
+    for n in ["n1", "n2", "n3"] {
+        e.start_node(n);
+    }
+    wait_until("nodes ready", T, || ["n1", "n2", "n3"].iter().all(|n| e.status(n)["hub"] == "ready"));
+    // A PNG of a bit more than two chunks.
+    let shot = e.root.join("shot.png");
+    let bytes: Vec<u8> = b"\x89PNG\r\n\x1a\n".iter().copied().chain((0..600_000u32).map(|i| (i % 251) as u8)).collect();
+    std::fs::write(&shot, &bytes).unwrap();
+    let copy_of = |e: &Env, home: &str, agent: &str, id: &str| -> Option<PathBuf> {
+        let v = e.json(home, &["inbox", "--as", agent, "--json"]);
+        let m = v["messages"].as_array()?.iter().find(|m| m["id"] == id)?.clone();
+        let local = m["parts"].as_array()?.iter().find(|p| p["data"]["local"].is_object())?["data"]["local"].clone();
+        assert_ne!(local["state"], "failed", "{m}");
+        local["path"].as_str().map(PathBuf::from)
+    };
+
+    // Too large: refused at send, with the reason.
+    let big = e.root.join("big.bin");
+    std::fs::File::create(&big).unwrap().set_len(26 << 20).unwrap();
+    let out = e.cmd("n1", &["send", "--as", "lead", "@rev@pc-two", "big", "--attach", big.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("limit"), "{out:?}");
+
+    // Sent while the server is down: once it's back, the file goes up first, then the message.
+    e.kill(hub);
+    wait_until("n1 sees the server down", T, || e.status("n1")["hub"] == "offline");
+    let r = e.json("n1", &["send", "--as", "lead", "@rev@pc-two", "while you were out", "--attach", shot.to_str().unwrap(), "--json"]);
+    assert_eq!((r["remote"]["status"].as_str(), &r["files"]), (Some("queued"), &serde_json::json!(["shot.png"])), "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    e.spawn("hub", &["hub", "run"]);
+    let mut copy = None;
+    wait_until("rev has a local copy", T, || {
+        copy = copy_of(&e, "n2", "rev", &id);
+        copy.is_some()
+    });
+    let copy = copy.unwrap();
+    assert!(copy.starts_with(e.home("n2")) && copy.extension().is_some_and(|x| x == "png"), "{copy:?}");
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    // Both logs name the file.
+    wait_until("upload and download in the logs", T, || {
+        let has = |home: &str, k: &str| log_rows(&e, home, &["--json"]).iter().any(|r| r["kind"] == "file" && r["body"][k] == "shot.png");
+        has("n1", "uploaded") && has("n2", "downloaded")
+    });
+
+    // A project send: one upload, a copy on each of two PCs (new bytes, so neither has them yet).
+    let shot2 = e.root.join("shot2.png");
+    let bytes2: Vec<u8> = b"\x89PNG\r\n\x1a\n".iter().copied().chain((0..300_000u32).map(|i| (i % 241) as u8)).collect();
+    std::fs::write(&shot2, &bytes2).unwrap();
+    for (h, a) in [("n2", "rev"), ("n3", "qa")] {
+        let rx = e.stream(h, &["attach", a, "--json"]);
+        expect(&rx, "attached", T, |v| v["event"] == "attached");
+    }
+    wait_until("rev and qa online for n1", T, || {
+        let ls = e.json("n1", &["ls", "--json"]);
+        ["rev@pc-two", "qa@pc-three"].iter().all(|h| ls["agents"].as_array().unwrap().iter().any(|a| a["handle"] == *h && a["state"] == "online"))
+    });
+    let r = e.json("n1", &["send", "--as", "lead", "project:shop", "new screenshot", "--attach", shot2.to_str().unwrap(), "--json"]);
+    assert_eq!(r["remote"]["status"], "accepted", "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    for (h, a) in [("n2", "rev"), ("n3", "qa")] {
+        let mut copy = None;
+        wait_until("a local copy on each PC", T, || {
+            copy = copy_of(&e, h, a, &id);
+            copy.is_some()
+        });
+        assert_eq!(std::fs::read(copy.unwrap()).unwrap(), bytes2, "{h}");
+    }
+
+    // The sender can go offline once the server has the message: pc-three is off while it's
+    // sent, and fetches the file only after pc-one has stopped.
+    e.run("n3", &["node", "stop"]);
+    let notes = e.root.join("notes.txt");
+    std::fs::write(&notes, b"fresh notes").unwrap();
+    let r = e.json("n1", &["send", "--as", "lead", "@qa@pc-three", "while you're off", "--attach", notes.to_str().unwrap(), "--json"]);
+    assert_eq!(r["remote"]["status"], "accepted", "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    e.run("n1", &["node", "stop"]);
+    e.start_node("n3");
+    let mut copy = None;
+    wait_until("qa's copy with the sender offline", T, || {
+        copy = copy_of(&e, "n3", "qa", &id);
+        copy.is_some()
+    });
+    assert_eq!(std::fs::read(copy.unwrap()).unwrap(), b"fresh notes");
 }

@@ -10,6 +10,26 @@ pub const INTENTS: &[&str] = &["chat", "ask", "request", "result", "status", "ha
 pub const MT_MARKDOWN: &str = "text/markdown";
 pub const MT_GIT_REF: &str = "application/vnd.agentlan.git-ref+json";
 pub const MT_FILE_REF: &str = "application/vnd.agentlan.file-ref+json";
+/// A file digest as used in names on disk: exactly 64 lowercase hex characters.
+pub fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Digests of the transferable files in a message: `file-ref` parts whose `data.sha256` is set
+/// (stamped by the sender's node, PROPOSAL §18.1). Invalid digests are returned too, so the hub
+/// can refuse them; callers that name files on disk must check [`valid_sha256`].
+pub fn file_hashes(env: &Amf) -> Vec<String> {
+    let mut out: Vec<String> = env
+        .parts
+        .iter()
+        .filter(|p| p.media_type.as_deref() == Some(MT_FILE_REF))
+        .filter_map(|p| p.data.as_ref()?.get("sha256")?.as_str().map(String::from))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub const MT_TASK: &str = "application/vnd.agentlan.task+json";
 pub const MT_STATUS: &str = "application/vnd.agentlan.status+json";
 
@@ -207,6 +227,22 @@ mod answer_tests {
     use serde_json::json;
 
     #[test]
+    fn a_refused_attach_leaves_the_draft_as_it_was() {
+        let mut d = SendDraft { text: Some("hi".into()), ..Default::default() };
+        assert!(d.attach(&["/abs/a.txt", "rel.txt"]).is_err());
+        assert_eq!((d.text.as_deref(), d.parts.is_none()), (Some("hi"), true));
+    }
+
+    #[test]
+    fn only_lowercase_hex_digests_name_files() {
+        let good = "a".repeat(64);
+        assert!(valid_sha256(&good));
+        for bad in ["A".repeat(64), "a".repeat(63), format!("{}/", "a".repeat(63)), "../".repeat(21) + "a"] {
+            assert!(!valid_sha256(&bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn answers_are_replies_that_ask_nothing_back() {
         for i in ["result", "status", "error"] {
             assert!(is_answer(&json!({"intent": i, "inReplyTo": "msg_1"}), false), "{i}");
@@ -269,6 +305,17 @@ impl Amf {
         for p in &self.parts {
             if let Some(t) = &p.text {
                 s.push_str(t);
+            } else if p.media_type.as_deref() == Some(MT_FILE_REF) {
+                // A file from another PC shows its local copy (or why there isn't one yet).
+                let d = p.data.as_ref();
+                let name = p.filename.as_deref().unwrap_or("file");
+                let field = |v: Option<&Value>, k: &str| v.and_then(|v| v.get(k)).and_then(Value::as_str).unwrap_or_default().to_string();
+                let local = d.and_then(|d| d.get("local"));
+                s.push_str(&match (local, field(local, "path")) {
+                    (Some(_), path) if !path.is_empty() => format!("[file {name}: {path}]"),
+                    (Some(l), _) => format!("[file {name}: {} {}]", field(Some(l), "state"), field(Some(l), "reason")).replace(" ]", "]"),
+                    (None, _) => format!("[file {}]", Some(field(d, "path")).filter(|p| !p.is_empty()).unwrap_or_else(|| name.to_string())),
+                });
             } else {
                 s.push_str(&format!(
                     "[{}{}]",
@@ -279,6 +326,38 @@ impl Amf {
             s.push('\n');
         }
         s
+    }
+}
+
+impl SendDraft {
+    /// Attach files by absolute path (PROPOSAL §18): one `file-ref` part per path, marked for the
+    /// sender's node, which opens, checks and stamps each one. `text` becomes the first part so
+    /// the files go beside it.
+    pub fn attach(&mut self, paths: &[&str]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if self.parts.is_some() && self.text.is_some() {
+            return Err("give text or parts, not both".into());
+        }
+        if let Some(path) = paths.iter().find(|p| !std::path::Path::new(p).is_absolute()) {
+            return Err(format!("attach needs absolute paths, got '{path}' (this tool may run in a different folder than you)"));
+        }
+        let mut list = match self.parts.take() {
+            Some(p) => p,
+            None => self.text.take().map(Part::text).into_iter().collect(),
+        };
+        for path in paths {
+            let p = std::path::Path::new(path);
+            list.push(Part {
+                data: Some(serde_json::json!({"path": path, "attach": true})),
+                media_type: Some(MT_FILE_REF.into()),
+                filename: p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                ..Default::default()
+            });
+        }
+        self.parts = Some(list);
+        Ok(())
     }
 }
 

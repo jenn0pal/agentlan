@@ -21,6 +21,32 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_BODY: usize = 256 * 1024;
 /// Maximum size of a single `raw` part (base64 text) in v1.
 pub const MAX_RAW_PART: usize = 64 * 1024;
+// File transfer between PCs (PROPOSAL §18). Limits decided by the user on 2026-12-10.
+/// Announced in `Hello`/`Welcome` by peers that speak the file frames.
+pub const FEATURE_FILES: &str = "files";
+/// Bytes per `FileChunk` before base64 (about 342 KiB encoded, well under `MAX_FRAME`).
+pub const FILE_CHUNK: usize = 256 * 1024;
+/// Largest attached file.
+pub const MAX_FILE: u64 = 25 << 20;
+/// Most files attached to one message, and their total size.
+pub const MAX_FILES_PER_MSG: usize = 4;
+pub const MAX_FILES_BYTES_PER_MSG: u64 = 50 << 20;
+/// Hub storage: unexpired uploads per PC and in total (unfinished uploads count).
+pub const HUB_FILES_PER_PC: u64 = 500 << 20;
+pub const HUB_FILES_TOTAL: u64 = 2 << 30;
+/// Received files kept on one PC (unfinished downloads count).
+pub const NODE_FILES_TOTAL: u64 = 1 << 30;
+/// An offer or download with no chunk for this long is abandoned and its reservation released.
+pub const FILE_IDLE_SECS: i64 = 600;
+/// `FileError` / `Rejected` codes.
+pub const FILE_TOO_LARGE: &str = "TOO_LARGE";
+pub const FILE_QUOTA: &str = "QUOTA";
+pub const FILE_HASH_MISMATCH: &str = "HASH_MISMATCH";
+pub const FILE_NOT_FOUND: &str = "NOT_FOUND";
+pub const FILE_NOT_ALLOWED: &str = "NOT_ALLOWED";
+/// `Rejected` code: a `file-ref` names a file this PC hasn't uploaded completely.
+pub const FILE_MISSING: &str = "FILE_MISSING";
+
 /// Default message time-to-live.
 pub const DEFAULT_TTL_HOURS: i64 = 24;
 
