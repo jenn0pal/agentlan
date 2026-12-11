@@ -2082,8 +2082,10 @@ fn files_cross_pcs_through_the_server() {
         has("n1", "uploaded") && has("n2", "downloaded")
     });
 
-    // A project send reaches agents on two PCs, and the sender can go offline once the server
-    // has the message: the file is already there.
+    // A project send: one upload, a copy on each of two PCs (new bytes, so neither has them yet).
+    let shot2 = e.root.join("shot2.png");
+    let bytes2: Vec<u8> = b"\x89PNG\r\n\x1a\n".iter().copied().chain((0..300_000u32).map(|i| (i % 241) as u8)).collect();
+    std::fs::write(&shot2, &bytes2).unwrap();
     for (h, a) in [("n2", "rev"), ("n3", "qa")] {
         let rx = e.stream(h, &["attach", a, "--json"]);
         expect(&rx, "attached", T, |v| v["event"] == "attached");
@@ -2092,16 +2094,32 @@ fn files_cross_pcs_through_the_server() {
         let ls = e.json("n1", &["ls", "--json"]);
         ["rev@pc-two", "qa@pc-three"].iter().all(|h| ls["agents"].as_array().unwrap().iter().any(|a| a["handle"] == *h && a["state"] == "online"))
     });
-    let r = e.json("n1", &["send", "--as", "lead", "project:shop", "new screenshot", "--attach", shot.to_str().unwrap(), "--json"]);
+    let r = e.json("n1", &["send", "--as", "lead", "project:shop", "new screenshot", "--attach", shot2.to_str().unwrap(), "--json"]);
     assert_eq!(r["remote"]["status"], "accepted", "{r}");
     let id = r["id"].as_str().unwrap().to_string();
-    e.run("n1", &["node", "stop"]);
     for (h, a) in [("n2", "rev"), ("n3", "qa")] {
         let mut copy = None;
         wait_until("a local copy on each PC", T, || {
             copy = copy_of(&e, h, a, &id);
             copy.is_some()
         });
-        assert_eq!(std::fs::read(copy.unwrap()).unwrap(), bytes, "{h}");
+        assert_eq!(std::fs::read(copy.unwrap()).unwrap(), bytes2, "{h}");
     }
+
+    // The sender can go offline once the server has the message: pc-three is off while it's
+    // sent, and fetches the file only after pc-one has stopped.
+    e.run("n3", &["node", "stop"]);
+    let notes = e.root.join("notes.txt");
+    std::fs::write(&notes, b"fresh notes").unwrap();
+    let r = e.json("n1", &["send", "--as", "lead", "@qa@pc-three", "while you're off", "--attach", notes.to_str().unwrap(), "--json"]);
+    assert_eq!(r["remote"]["status"], "accepted", "{r}");
+    let id = r["id"].as_str().unwrap().to_string();
+    e.run("n1", &["node", "stop"]);
+    e.start_node("n3");
+    let mut copy = None;
+    wait_until("qa's copy with the sender offline", T, || {
+        copy = copy_of(&e, "n3", "qa", &id);
+        copy.is_some()
+    });
+    assert_eq!(std::fs::read(copy.unwrap()).unwrap(), b"fresh notes");
 }

@@ -206,7 +206,7 @@ pub fn sent(v: &Value) -> String {
     let remote = &v["remote"];
     let r = match remote["status"].as_str() {
         Some("accepted") => format!("{} remote recipient(s) accepted", remote["count"]),
-        Some("queued") => "remote leg queued (server unreachable; it will be delivered when it returns)".into(),
+        Some("queued") => "remote leg queued (the server hasn't taken it yet: it's unreachable, or attached files are still uploading; it goes when it can)".into(),
         Some("rejected") => format!("remote leg rejected: {} {}", s(remote, "code"), s(remote, "msg")),
         _ => "no remote recipients".into(),
     };
@@ -241,7 +241,7 @@ fn part_lines(m: &Value, my_machine: &str) -> String {
             }
         } else if mt.ends_with("file-ref+json") {
             let at = d["lines"].as_str().map(|l| format!("{}:{l}", s(d, "path"))).unwrap_or_else(|| s(d, "path").to_string());
-            if s(d, "machine") == my_machine {
+            if !my_machine.is_empty() && s(d, "machine") == my_machine {
                 format!("[file] {at} (same machine — open it directly)")
             } else {
                 format!("[file on another machine] {at} — not on your machine; ask for the content or use the git ref")
@@ -277,7 +277,7 @@ pub fn views(msgs: &[Value], my_machine: &str) -> Value {
                            "state": if l["state"] == "pending" { json!("downloading") } else { l["state"].clone() },
                            "path": l["path"], "reason": l["reason"], "trust": "untrusted-peer"})
                 } else {
-                    json!({"path": d["path"], "onYourMachine": s(d, "machine") == my_machine})
+                    json!({"path": d["path"], "onYourMachine": !my_machine.is_empty() && s(d, "machine") == my_machine})
                 }
             })
             .collect();

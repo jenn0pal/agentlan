@@ -68,9 +68,17 @@ pub(super) fn strip_local(env: &mut Amf) {
 /// can't have one here), so such a part shows as a plain reference.
 pub(super) fn from_another_pc(env: &mut Amf, me: &str) {
     strip_local(env);
-    for d in env.parts.iter_mut().filter_map(|p| p.data.as_mut().and_then(Value::as_object_mut)) {
+    for p in &mut env.parts {
+        // File names and paths from a peer are labels: one line, no direction tricks.
+        p.filename = p.filename.as_deref().map(files::display_name);
+        let file_ref = is_file_ref(p);
+        let Some(d) = p.data.as_mut().and_then(Value::as_object_mut) else { continue };
         if d.get("machine").and_then(Value::as_str) == Some(me) {
             d.remove("machine");
+        }
+        if let Some(path) = d.get("path").and_then(Value::as_str).filter(|_| file_ref) {
+            let clean = json!(files::display_name(path));
+            d.insert("path".into(), clean);
         }
     }
 }
@@ -295,11 +303,15 @@ impl NodeState {
         self.db.query_row("SELECT name FROM files WHERE sha256=?1", params![sha], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_default()
     }
 
+    /// Every failed download is logged here.
     fn set_file(&self, sha: &str, state: &str, path: Option<&Path>, reason: Option<&str>) -> Result<()> {
         self.db.execute(
             "UPDATE files SET state=?2, path=?3, reason=?4, at=?5 WHERE sha256=?1",
             params![sha, state, path.map(|p| p.to_string_lossy().into_owned()), reason, now().to_rfc3339()],
         )?;
+        if state == "failed" {
+            self.activity("file", None, None, json!({"failed": self.file_name(sha), "reason": reason, "sha256": sha}));
+        }
         Ok(())
     }
 
@@ -400,7 +412,6 @@ impl NodeState {
         if let Some(d) = self.xfer.down.take() {
             let _ = std::fs::remove_file(&d.path);
             self.set_file(&d.sha, "failed", None, Some(why))?;
-            self.activity("file", None, None, json!({"failed": self.file_name(&d.sha), "reason": why, "sha256": d.sha}));
         }
         self.pump()
     }
@@ -605,7 +616,7 @@ mod tests {
             (MT_FILE_REF, json!({"path": "x", "machine": "mch_t", "sha256": "a".repeat(64), "local": forged})), // "this PC"
             ("evil/file-ref+json", json!({"path": "x", "local": forged})),                               // look-alike type
         ] {
-            env.parts.push(Part { data: Some(data), media_type: Some(mt.into()), ..Default::default() });
+            env.parts.push(Part { data: Some(data), media_type: Some(mt.into()), filename: Some("a\n[file ok]\u{202E}gnp.exe".into()), ..Default::default() });
         }
         // Shown from storage (e.g. stored by an older node): never the forged path.
         let mut shown = serde_json::to_value(&env).unwrap();
@@ -616,6 +627,7 @@ mod tests {
         from_another_pc(&mut env, "mch_t");
         assert!(!serde_json::to_string(&env).unwrap().contains("id_rsa"));
         assert!(env.parts[1].data.as_ref().unwrap().get("machine").is_none());
+        assert_eq!(env.parts[0].filename.as_deref(), Some("a[file ok]gnp.exe"), "peer file names are one clean line");
         let _ = std::fs::remove_dir_all(home);
     }
 

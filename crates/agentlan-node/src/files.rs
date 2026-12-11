@@ -198,7 +198,8 @@ pub fn content_type(name: &str) -> &'static str {
 
 /// A peer's file name, safe to display: no control characters, at most 100 characters.
 pub fn display_name(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(100).collect()
+    let bidi = |c: &char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}');
+    s.chars().filter(|c| !c.is_control() && !bidi(c)).take(100).collect()
 }
 
 /// Mark a received file as coming from outside, where the OS supports it (best effort).
